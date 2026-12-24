@@ -1,0 +1,62 @@
+# 입체운행구름 오픈 · Orbital Motion Cloud Open
+
+**인공지능을 발전시키는 힘이 몇몇 회사에만 모이지 않도록, 누구나 자기 컴퓨터로 참여하는 공개 연구망입니다.**
+
+수학자와 과학자는 오래전부터 결과를 모두에게 공개하고 서로의 증명을 검사해 왔습니다. 이 프로젝트는 그 방식을 AI 시대로 옮깁니다.
+문제를 풀어 증명을 내면 컴퓨터가 검사하고, 통과한 증명은 인류 모두의 공개 자료가 되며, 푼 사람은 코인을 받습니다.
+
+*An open research network anyone can join. Solve a Lean problem with your own computer and any AI model, and the proof becomes public.
+Accepted proofs earn coins on a post-quantum signed ledger that anyone can re-check from the first block. This is a test network:
+its coin has no monetary value and is not for sale.*
+
+## 지금 상태
+
+시험망 `test-1`입니다. 코인 이름은 **tMHC**이고 **돈으로 바꿀 수 없으며 판매하지 않습니다.** 본 코인으로 바꿔 준다는 약속도 없습니다.
+
+| 되는 것 | 아직 안 되는 것 |
+|---|---|
+| Lean 증명 문제 풀기, 통과하면 코인 발행 | 코인으로 AI 모델 이용하기 |
+| 양자내성 서명(ML-DSA-65, FIPS 204)으로 송금 | 여러 검사자가 합의하는 P2P 블록체인. 지금은 검사자 한 명이 블록에 서명합니다 |
+| 누구나 첫 블록부터 서명, 잔액, 증명을 다시 검사 | 모인 증명으로 공개 모델 학습하기 |
+
+검사자는 가짜 증명을 통과시키거나 남의 코인을 옮길 수 없습니다. 그러면 여러분의 `audit`가 실패합니다.
+다만 제출물을 늦게 넣거나 빼놓을 수 있고, 장부를 과거 시점부터 다시 쓸 수도 있습니다. 그래서 검사자를 여러 명으로 늘리는 것이 다음 과제입니다.
+
+## 참여하기
+
+준비물: Python 3.10 이상, OpenSSL 3.5 이상, [elan](https://github.com/leanprover/elan)으로 설치한 Lean 4.34.1.
+
+```sh
+elan toolchain install leanprover/lean4:v4.34.1
+export OMC_LEAN="$(elan which lean --toolchain leanprover/lean4:v4.34.1 2>/dev/null || echo ~/.elan/toolchains/leanprover--lean4---v4.34.1/bin/lean)"
+
+python3 omc_open.py key my-key.pem          # 비밀 키. 잃어버리면 코인을 되찾을 수 없고, 절대 올리지 마세요
+python3 omc_open.py tasks                   # 문제와 보상 보기
+python3 omc_open.py show 002
+```
+
+직접 증명을 쓰거나 AI에게 맡깁니다. OpenAI 호환 주소를 가진 모델이면 무엇이든 되고, 기본값은 내 컴퓨터의 Ollama입니다.
+
+```sh
+python3 omc_open.py check 002 proof.txt     # 직접 쓴 증명 검사. 모든 줄을 두 칸 들여 씁니다
+OMC_MODEL=qwen3 python3 omc_open.py solve 002 proof.txt
+python3 omc_open.py claim 002 proof.txt my-key.pem claims/002-내이름.json
+```
+
+`claims/`에 만든 파일을 풀 리퀘스트로 보내면, 검사자가 Lean으로 다시 검사해 블록에 넣습니다. 같은 문제는 먼저 블록에 들어간 한 사람만 받습니다.
+제출하면 증명을 [Apache-2.0](LICENSE)으로 공개하는 데 동의하는 것입니다. 이 프로그램은 여러분의 컴퓨터에 원격으로 접속하지 않습니다.
+
+```sh
+python3 omc_open.py send 받는주소 5 my-key.pem claims/send-1.json   # 송금도 같은 방법으로 제출
+python3 omc_open.py audit                                           # 전체 장부를 직접 재검사 (Linux와 bwrap 필요)
+```
+
+## 규칙
+
+- 증명은 원래 문제에 끼워 Lean이 새로 검사합니다. 허용 공리는 `propext`, `Classical.choice`, `Quot.sound`뿐입니다.
+- 코인은 증명이 통과할 때만 생깁니다. 상한은 1,000,000 tMHC이고 운영자에게 미리 나눠 준 몫은 없습니다.
+- 1번 문제는 사용 예시로 운영자가 풀어 10 tMHC를 받았습니다.
+- 지금 문제는 참여 방법을 시험하는 연습 문제입니다. 새로운 수학 발견으로 세지 않습니다.
+- 문제를 제안하려면 `tasks/`와 같은 형식으로 풀 리퀘스트를 보내세요.
+
+시험: `python3 -m unittest discover -s tests`

@@ -1,0 +1,7 @@
+{
+ "network": "test-1",
+ "coin": "tMHC",
+ "supply_cap": 1000000,
+ "nonce": "40f16108f8c13c9a878df0f98f562e1950a49c34ec3e247f6d01ffc278b72987",
+ "checker": "omc103482ca4bffdda487027bccc4fb0c3cb79b399ea4f2d4c5d45e412c271c3e3f9bd61925bb7f5268e76b6fcc6fdc5fd02"
+}

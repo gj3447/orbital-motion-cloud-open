@@ -1,0 +1,7 @@
+{
+ "title": "Insertion sort keeps the total",
+ "name": "sort_total",
+ "context": "def total : List Nat → Nat\n  | [] => 0\n  | x :: xs => x + total xs\n\ndef ins (a : Nat) : List Nat → List Nat\n  | [] => [a]\n  | x :: xs => if a ≤ x then a :: x :: xs else x :: ins a xs\n\ndef sort : List Nat → List Nat\n  | [] => []\n  | x :: xs => ins x (sort xs)\n",
+ "statement": "theorem sort_total (xs : List Nat) : total (sort xs) = total xs",
+ "reward": 20
+}

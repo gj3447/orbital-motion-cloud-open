@@ -1,0 +1,7 @@
+{
+ "title": "Insertion sort returns a sorted list",
+ "name": "sort_sorted",
+ "context": "def ins (a : Nat) : List Nat → List Nat\n  | [] => [a]\n  | x :: xs => if a ≤ x then a :: x :: xs else x :: ins a xs\n\ndef sort : List Nat → List Nat\n  | [] => []\n  | x :: xs => ins x (sort xs)\n",
+ "statement": "theorem sort_sorted (xs : List Nat) : (sort xs).Pairwise (· ≤ ·)",
+ "reward": 30
+}

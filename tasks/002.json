@@ -1,0 +1,7 @@
+{
+ "title": "Doubling every entry doubles the total",
+ "name": "total_double",
+ "context": "def total : List Nat → Nat\n  | [] => 0\n  | x :: xs => x + total xs\n\ndef double : List Nat → List Nat\n  | [] => []\n  | x :: xs => x :: x :: double xs\n",
+ "statement": "theorem total_double (xs : List Nat) : total (double xs) = 2 * total xs",
+ "reward": 10
+}

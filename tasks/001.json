@@ -1,0 +1,7 @@
+{
+ "title": "Reversing a list keeps its total",
+ "name": "total_reverse",
+ "context": "def total : List Nat → Nat\n  | [] => 0\n  | x :: xs => x + total xs\n",
+ "statement": "theorem total_reverse (xs : List Nat) : total xs.reverse = total xs",
+ "reward": 10
+}

@@ -1,0 +1,7 @@
+{
+ "title": "Mirroring a tree reverses its items",
+ "name": "items_mirror",
+ "context": "inductive Tree where\n  | leaf : Tree\n  | node : Tree → Nat → Tree → Tree\n\ndef mirror : Tree → Tree\n  | .leaf => .leaf\n  | .node l v r => .node (mirror r) v (mirror l)\n\ndef items : Tree → List Nat\n  | .leaf => []\n  | .node l v r => items l ++ v :: items r\n",
+ "statement": "theorem items_mirror (t : Tree) : items (mirror t) = (items t).reverse",
+ "reward": 20
+}

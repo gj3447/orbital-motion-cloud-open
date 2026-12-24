@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Solve Lean problems, earn coins, and re-check the whole public ledger yourself.
+
+Needs Python 3.10+, OpenSSL 3.5+ (ML-DSA-65 signatures) and Lean 4.34.1.
+"""
+import argparse, base64, hashlib, json, os, re, shutil, subprocess, sys, tempfile, textwrap, urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+LEAN_VERSION = "4.34.1"
+AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+# A proof body may not start a new command, reach the outside world or skip the goal.
+FORBIDDEN = re.compile(
+    r"#|\b(?:sorry|sorryAx|admit|stop|native_decide|axiom|unsafe|partial|run_tac|run_cmd|by_elab|elab\w*|macro\w*|syntax|notation|"
+    r"infix\w*|prefix|postfix|set_option|open|namespace|section|end|theorem|lemma|def|abbrev|example|instance|inductive|structure|class|"
+    r"attribute|local|scoped|export|import|mutual|initialize|builtin_initialize|deriving|implemented_by|extern|universe|variable|IO)\b")
+PROOF_LIMIT = 20000
+
+
+class Refused(Exception):
+    pass
+
+
+def need(ok, why):
+    if not ok:
+        raise Refused(why)
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def digest(kind, value):
+    return hashlib.sha384(f"omc-open/{kind}/1\0".encode() + encode(value)).hexdigest()
+
+
+def exact(value, fields, what):
+    need(isinstance(value, dict) and set(value) == set(fields.split()), f"wrong fields in {what}")
+
+
+def load(path):
+    def unique(pairs):
+        need(len({k for k, _ in pairs}) == len(pairs), f"repeated key in {path}")
+        return dict(pairs)
+    return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
+
+
+# ---------- ML-DSA-65 keys and signatures (FIPS 204), through OpenSSL ----------
+
+def openssl(*args, data=None):
+    p = subprocess.run([os.environ.get("OMC_OPENSSL", "openssl"), *map(str, args)], input=data, capture_output=True)
+    need(p.returncode == 0, "OpenSSL refused: " + p.stderr.decode(errors="replace").strip()[:200])
+    return p.stdout
+
+
+def public_key(key):
+    return base64.b64encode(openssl("pkey", "-in", key, "-pubout", "-outform", "DER")).decode()
+
+
+def address(public):
+    need(isinstance(public, str), "public key must be text")
+    raw = base64.b64decode(public, validate=True)
+    need(len(raw) == 1974, "not an ML-DSA-65 public key")
+    return "omc1" + hashlib.sha384(b"omc-open/address/1\0" + raw).hexdigest()
+
+
+def sign(body, key):
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "m").write_bytes(encode(body))
+        s = openssl("pkeyutl", "-sign", "-inkey", key, "-rawin", "-in", Path(d) / "m")
+    return dict(body=body, public_key=public_key(key), signature=base64.b64encode(s).decode())
+
+
+def signer(packet):
+    """Address that really signed this packet."""
+    exact(packet, "body public_key signature", "signed packet")
+    who = address(packet["public_key"])
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "m").write_bytes(encode(packet["body"]))
+        (d / "s").write_bytes(base64.b64decode(packet["signature"], validate=True))
+        (d / "k").write_bytes(base64.b64decode(packet["public_key"], validate=True))
+        openssl("pkeyutl", "-verify", "-pubin", "-inkey", d / "k", "-keyform", "DER", "-rawin", "-in", d / "m", "-sigfile", d / "s")
+    return who
+
+
+# ---------- problems and proofs ----------
+
+def tasks(root=ROOT):
+    out = {}
+    for path in sorted((root / "tasks").glob("*.json")):
+        t = load(path)
+        exact(t, "context name reward statement title", path.name)
+        need(type(t["reward"]) is int and t["reward"] > 0, f"bad reward in {path.name}")
+        need(re.fullmatch(r"[a-z][a-z0-9_]*", t["name"]) and t["statement"].startswith("theorem " + t["name"] + " "), f"bad name in {path.name}")
+        out[path.stem] = dict(t, id=path.stem, digest=digest("task", t))
+    return out
+
+
+def lean_command():
+    lean = os.environ.get("OMC_LEAN") or shutil.which("lean")
+    need(lean, "Lean is missing. Install elan, then: elan toolchain install leanprover/lean4:v" + LEAN_VERSION)
+    lean = str(Path(lean).absolute())
+    version = subprocess.run([lean, "--version"], capture_output=True, text=True, cwd=ROOT).stdout
+    need(f"version {LEAN_VERSION}," in version, f"need Lean {LEAN_VERSION}, found: {version.strip()[:80]}")
+    return lean
+
+
+def check_proof(task, proof, own=False):
+    """Raise Refused unless Lean accepts the proof of the original statement."""
+    need(isinstance(proof, str) and 0 < len(proof) <= PROOF_LIMIT, "proof is empty or too long")
+    need(all(not line.strip() or line.startswith("  ") for line in proof.split("\n")), "indent every proof line by two spaces")
+    hit = FORBIDDEN.search(proof)
+    need(not hit, f"proof may not contain: {hit and hit[0]}")
+    source = f"{task['context']}\n{task['statement']} := by\n{proof}\n\n#print axioms _root_.{task['name']}\n"
+    command = [lean_command(), "-j1", "-M2048", "--json", "--stdin"]
+    box = shutil.which("bwrap")
+    if box:
+        home = Path.home()
+        keep = [Path(command[0]).resolve().parents[1], home / ".elan"]
+        binds = [x for p in keep if p.exists() and home in p.parents for x in ("--ro-bind", str(p), str(p))]
+        command = [box, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", str(home), *binds,
+                   "--unshare-net", "--unshare-pid", "--die-with-parent", "--chdir", "/tmp", *command]
+    else:
+        need(own, "checking other people's proofs needs the bwrap sandbox (Linux)")
+    try:
+        p = subprocess.run(command, input=source, text=True, capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise Refused("Lean took longer than 60 seconds")
+    notes = []
+    for line in p.stdout.splitlines():
+        try:
+            notes.append(json.loads(line))
+        except ValueError:
+            raise Refused("unexpected Lean output")
+    bad = [n["data"] for n in notes if n["severity"] == "error" or "sorry" in n["data"]]
+    need(not bad and p.returncode == 0, "Lean: " + (bad[0][:900] if bad else p.stderr[:300]))
+    last = notes[-1]["data"] if notes else ""
+    need(f"'{task['name']}'" in last and ("does not depend on any axioms" in last or "depends on axioms: [" in last), "no axiom report")
+    used = set(re.findall(r"[\w.]+", last.split("[", 1)[1])) if "[" in last else set()
+    need(used <= AXIOMS, "disallowed axioms: " + ", ".join(sorted(used - AXIOMS)))
+
+
+# ---------- ledger: every rule is applied again from the first block ----------
+
+class Ledger:
+    def __init__(self, root=ROOT, lean=False):
+        self.root, self.lean = root, lean
+        self.genesis = load(root / "chain/genesis.json")
+        exact(self.genesis, "checker coin network nonce supply_cap", "genesis")
+        need(type(self.genesis["supply_cap"]) is int and self.genesis["supply_cap"] > 0, "bad supply cap")
+        self.chain = digest("genesis", self.genesis)
+        self.tasks, self.balances, self.nonces, self.solved = tasks(root), {}, {}, {}
+        self.supply, self.height, self.head = 0, 0, self.chain
+        for path in sorted((root / "chain").glob("[0-9]*.json")):
+            need(path.name == f"{self.height + 1:06d}.json", f"missing or misnamed block before {path.name}")
+            self.block(load(path))
+
+    def block(self, packet):
+        need(signer(packet) == self.genesis["checker"], "block is not signed by the checker")
+        b = packet["body"]
+        exact(b, "chain entries height kind previous", "block")
+        need(b["kind"] == "block" and b["chain"] == self.chain and b["height"] == self.height + 1 and b["previous"] == self.head,
+             "block does not extend this ledger")
+        need(isinstance(b["entries"], list) and b["entries"], "empty block")
+        for entry in b["entries"]:
+            self.apply(entry)
+        self.height, self.head = b["height"], digest("block", b)
+
+    def apply(self, packet):
+        who, b = signer(packet), packet["body"]
+        need(isinstance(b, dict) and b.get("chain") == self.chain, "entry belongs to another ledger")
+        if b.get("kind") == "proof":
+            exact(b, "chain kind proof task task_digest", "proof entry")
+            t = self.tasks.get(b["task"])
+            need(t and t["digest"] == b["task_digest"], "unknown or changed problem")
+            need(b["task"] not in self.solved, "this problem is already solved")
+            need(self.supply + t["reward"] <= self.genesis["supply_cap"], "supply cap reached")
+            if self.lean:
+                check_proof(t, b["proof"])
+            self.solved[b["task"]] = who
+            self.supply += t["reward"]
+            self.balances[who] = self.balances.get(who, 0) + t["reward"]
+        elif b.get("kind") == "transfer":
+            exact(b, "amount chain kind nonce to", "transfer entry")
+            need(isinstance(b["to"], str) and re.fullmatch(r"omc1[0-9a-f]{96}", b["to"]) and b["to"] != who, "bad recipient")
+            need(type(b["amount"]) is int and 0 < b["amount"] <= self.balances.get(who, 0), "not enough coins")
+            need(type(b["nonce"]) is int and b["nonce"] == self.nonces.get(who, 0) + 1, "wrong nonce")
+            self.nonces[who] = b["nonce"]
+            self.balances[who] -= b["amount"]
+            self.balances[b["to"]] = self.balances.get(b["to"], 0) + b["amount"]
+        else:
+            raise Refused("unknown entry kind")
+
+    def seal(self, entries, key):
+        """Checker only: re-check entries with Lean and append one signed block."""
+        need(address(public_key(key)) == self.genesis["checker"], "this is not the checker key")
+        body = dict(kind="block", chain=self.chain, height=self.height + 1, previous=self.head, entries=entries)
+        packet = sign(body, key)
+        self.lean = True
+        self.block(packet)
+        path = self.root / f"chain/{self.height:06d}.json"
+        with path.open("x", encoding="utf-8") as h:
+            h.write(json.dumps(packet, indent=1) + "\n")
+        return path
+
+
+# ---------- solving with any OpenAI-compatible model ----------
+
+def ask_model(prompt):
+    url = os.environ.get("OMC_MODEL_URL", "http://127.0.0.1:11434/v1").rstrip("/") + "/chat/completions"
+    head = {"Content-Type": "application/json"}
+    if os.environ.get("OMC_MODEL_KEY"):
+        head["Authorization"] = "Bearer " + os.environ["OMC_MODEL_KEY"]
+    body = dict(model=os.environ.get("OMC_MODEL", "qwen3"), max_tokens=1024, temperature=.6, messages=[dict(role="user", content=prompt)])
+    with urllib.request.urlopen(urllib.request.Request(url, encode(body), head), timeout=300) as r:
+        return json.load(r)["choices"][0]["message"]["content"] or ""
+
+
+def proof_text(answer):
+    blocks = re.findall(r"```(?:lean4?)?\s*\n(.*?)(?:```|\Z)", answer, re.S)
+    s = blocks[-1] if blocks else answer
+    if re.search(r"^\s*(?:theorem|lemma)\b", s, re.M) and ":= by" in s:
+        s = s.split(":= by", 1)[1]
+    s = re.sub(r"^\s*by\b[ \t]*\n?", "", s.strip("\n"))
+    return textwrap.indent(textwrap.dedent(s).strip("\n"), "  ")
+
+
+def solve(task, attempts):
+    last = ""
+    for n in range(1, attempts + 1):
+        proof = proof_text(ask_model(
+            f"Prove this in core Lean {LEAN_VERSION}, without Mathlib.\n```lean\n{task['context']}\n{task['statement']} := by\n```\n{last}"
+            "Return only the tactic block, in one lean code block."))
+        try:
+            check_proof(task, proof, own=True)
+            return proof
+        except Refused as why:
+            print(f"attempt {n}: {str(why).splitlines()[0][:120]}", file=sys.stderr)
+            last = f"This attempt failed:\n```lean\n{proof[:1500]}\n```\n{why}\n"
+    raise Refused(f"no proof after {attempts} attempts")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="do", required=True)
+    def command(name, text, *args):
+        p = sub.add_parser(name, help=text)
+        for a in args:
+            p.add_argument(a, type=int if a in ("amount", "--attempts") else str, **({"default": 5} if a == "--attempts" else {}))
+    command("key", "create your secret ML-DSA-65 key file and show your address", "file")
+    command("tasks", "list problems and rewards")
+    command("show", "print one problem", "task")
+    command("check", "check your proof file with Lean", "task", "proof")
+    command("solve", "let a model write the proof (OMC_MODEL_URL, OMC_MODEL, OMC_MODEL_KEY)", "task", "proof", "--attempts")
+    command("claim", "sign a checked proof; writes a claim file to submit", "task", "proof", "key", "out")
+    command("send", "sign a coin transfer; writes a file to submit", "to", "amount", "key", "out")
+    command("audit", "re-check every signature, balance and proof from the first block")
+    command("balances", "show balances after checking signatures (audit also re-runs proofs)")
+    p = sub.add_parser("seal", help="checker only: re-check submitted files and append a block")
+    p.add_argument("key")
+    p.add_argument("entries", nargs="+")
+    a = ap.parse_args(argv)
+    try:
+        if a.do == "key":
+            need(not Path(a.file).exists(), "that file already exists")
+            os.umask(0o077)
+            openssl("genpkey", "-algorithm", "ML-DSA-65", "-out", a.file)
+            return print(address(public_key(a.file)))
+        if a.do in ("tasks", "show", "check", "solve"):
+            every = tasks()
+            if a.do == "tasks":
+                done = Ledger().solved
+                for t in every.values():
+                    print(f"{t['id']}  {t['reward']:>4}  {'solved' if t['id'] in done else 'open  '}  {t['title']}")
+                return
+            need(a.task in every, "unknown problem")
+            t = every[a.task]
+            if a.do == "show":
+                print(f"{t['context']}\n{t['statement']} := by")
+            elif a.do == "check":
+                check_proof(t, Path(a.proof).read_text(encoding="utf-8").rstrip(), own=True)
+                print("accepted")
+            else:
+                need(not Path(a.proof).exists(), "that file already exists")
+                Path(a.proof).write_text(solve(t, a.attempts) + "\n", encoding="utf-8")
+                print("accepted")
+            return
+        if a.do == "seal":
+            return print(Ledger().seal([load(e) for e in a.entries], a.key))
+        ledger = Ledger(lean=a.do == "audit")
+        if a.do == "claim":
+            need(a.task in ledger.tasks, "unknown problem")
+            t, proof = ledger.tasks[a.task], Path(a.proof).read_text(encoding="utf-8").rstrip()
+            check_proof(t, proof, own=True)
+            body = dict(kind="proof", chain=ledger.chain, task=a.task, task_digest=t["digest"], proof=proof)
+        elif a.do == "send":
+            who = address(public_key(a.key))
+            body = dict(kind="transfer", chain=ledger.chain, to=a.to, amount=a.amount, nonce=ledger.nonces.get(who, 0) + 1)
+        else:
+            return print(json.dumps(dict(network=ledger.genesis["network"], coin=ledger.genesis["coin"], height=ledger.height, supply=ledger.supply,
+                                         supply_cap=ledger.genesis["supply_cap"], solved=len(ledger.solved), proofs_rechecked=ledger.lean,
+                                         balances=ledger.balances), indent=1))
+        packet = sign(body, a.key)
+        ledger.apply(packet)
+        with open(a.out, "x", encoding="utf-8") as h:
+            h.write(json.dumps(packet, indent=1) + "\n")
+        print("wrote", a.out)
+    except (Refused, OSError, ValueError) as why:
+        sys.exit(f"refused: {why}")
+
+
+if __name__ == "__main__":
+    main()
