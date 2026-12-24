@@ -21,6 +21,10 @@ class Refused(Exception):
     pass
 
 
+class TooSlow(Refused):
+    """Says nothing about the proof: this computer may just be busy."""
+
+
 def need(ok, why):
     if not ok:
         raise Refused(why)
@@ -126,7 +130,7 @@ def check_proof(task, proof, own=False):
     try:
         p = subprocess.run(command, input=source, text=True, capture_output=True, timeout=60)
     except subprocess.TimeoutExpired:
-        raise Refused("Lean took longer than 60 seconds")
+        raise TooSlow("Lean took longer than 60 seconds")
     notes = []
     for line in p.stdout.splitlines():
         try:

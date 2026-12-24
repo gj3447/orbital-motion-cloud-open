@@ -1,0 +1,17 @@
+{
+ "network": "d-no-founder",
+ "coin": "tMHC",
+ "supply_cap": 1000000,
+ "nonce": "db533a952914ce21ba7172f4f64748cc766e2ebbd5aa4f646de7c13804525ecf",
+ "validators": [
+  "omc10273d11fb1594b4bff8ea4b01d5355d74cf2e501cc6aff92e9d19790786ad367504e02fdc009446b33c317ac2878993f",
+  "omc1007da860c078ca05e565e6137b5591468272c7816cfa5d9c60328aa0f2e99fe614d4081c8051ebe871b491c52e148b98",
+  "omc108e9c5278d4dd8a2b1e97947edf764c7427f6bd57838717c6c0a47790f5310f84a3e49dd54c2943fdfde727293c45265",
+  "omc16dd1c80a390870faf0df83cbe7fcaf70513780d4a9268100daef3dfba8f34a5d7117ad5cbcabefee7147a9de80f76654"
+ ],
+ "founder": {
+  "address": null,
+  "percent": 0,
+  "mode": "none"
+ }
+}
