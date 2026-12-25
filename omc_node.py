@@ -723,6 +723,7 @@ def main(argv=None):
             if a.key and not a.record:
                 g = Chain(a.folder)
                 a.record = Path.home() / f".local/state/omc-open/{g.id[:16]}-{o.address(o.public_key(a.key))[4:20]}.json"
+            o.self_test()
             return Node(a.folder, a.key, a.host, a.port, a.peer, a.record, limit=a.limit).run()
         chain, node, who = Chain(a.folder), a.node.rstrip("/"), o.address(o.public_key(a.key))   # the folder supplies the network identity
         submit = lambda **body: fetch(node + "/gossip", dict(packets=[entry(chain, a.key, **body)]))

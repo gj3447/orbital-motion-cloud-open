@@ -110,6 +110,32 @@ def lean_command():
     return lean
 
 
+def sandbox(command, own=False):
+    """Run Lean without network, secrets or write access. OMC_SANDBOX=docker suits Ubuntu 24.04, which blocks bwrap."""
+    limit = ["timeout", "-s", "KILL", "60"]
+    toolchain = subprocess.run([command[0], "--print-prefix"], capture_output=True, text=True, cwd=ROOT).stdout.strip()
+    if os.environ.get("OMC_SANDBOX") == "docker":
+        need(toolchain, "cannot find the Lean toolchain folder")
+        return ["docker", "run", "--rm", "-i", "--init", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
+                "--security-opt=no-new-privileges", "--user=65534:65534", "--memory=3g", "--memory-swap=3g", "--pids-limit=128", "--cpus=2",
+                "--tmpfs=/tmp:size=64m", "--workdir=/tmp", f"--volume={toolchain}:/lean:ro",
+                os.environ.get("OMC_SANDBOX_IMAGE", "debian:trixie-slim"), *limit, "/lean/bin/lean", *command[1:]]
+    box = shutil.which("bwrap")
+    if not box:
+        need(own, "checking other people's proofs needs a sandbox: bwrap, or OMC_SANDBOX=docker (Linux)")
+        return command
+    home = Path.home()
+    keep = [Path(toolchain or command[0]).resolve(), home / ".elan"]
+    binds = [x for p in keep if p.exists() and home in p.parents for x in ("--ro-bind", str(p), str(p))]
+    return [box, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", str(home), *binds,
+            "--unshare-net", "--unshare-pid", "--die-with-parent", "--chdir", "/tmp", *limit, *command]
+
+
+def self_test():
+    """A validator whose Lean or sandbox is broken must not start: it would only slow the others down."""
+    check_proof(dict(context="", name="ready", statement="theorem ready : True"), "  trivial")
+
+
 def check_proof(task, proof, own=False):
     """Raise Refused unless Lean accepts the proof of the original statement."""
     need(isinstance(proof, str) and 0 < len(proof) <= PROOF_LIMIT, "proof is empty or too long")
@@ -117,20 +143,14 @@ def check_proof(task, proof, own=False):
     hit = FORBIDDEN.search(proof)
     need(not hit, f"proof may not contain: {hit and hit[0]}")
     source = f"{task['context']}\n{task['statement']} := by\n{proof}\n\n#print axioms _root_.{task['name']}\n"
-    command = [lean_command(), "-j1", "-M2048", "--json", "--stdin"]
-    box = shutil.which("bwrap")
-    if box:
-        home = Path.home()
-        keep = [Path(command[0]).resolve().parents[1], home / ".elan"]
-        binds = [x for p in keep if p.exists() and home in p.parents for x in ("--ro-bind", str(p), str(p))]
-        command = [box, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", str(home), *binds,
-                   "--unshare-net", "--unshare-pid", "--die-with-parent", "--chdir", "/tmp", *command]
-    else:
-        need(own, "checking other people's proofs needs the bwrap sandbox (Linux)")
     try:
-        p = subprocess.run(command, input=source, text=True, capture_output=True, timeout=60)
+        p = subprocess.run(sandbox([lean_command(), "-j1", "-M2048", "--json", "--stdin"], own), input=source, text=True, capture_output=True, timeout=75)
     except subprocess.TimeoutExpired:
         raise TooSlow("Lean took longer than 60 seconds")
+    if p.returncode in (124, 137):
+        raise TooSlow("Lean was stopped: too slow or too much memory")
+    if p.stderr.startswith(("bwrap:", "docker:")) or p.returncode == 125:
+        raise TooSlow("the sandbox does not start: " + p.stderr.strip()[:300])   # our fault, not the proof's
     notes = []
     for line in p.stdout.splitlines():
         try:

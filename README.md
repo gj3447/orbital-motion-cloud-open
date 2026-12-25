@@ -53,7 +53,7 @@ python3 omc_open.py claim 002 proof.txt my-key.pem claims/002-내이름.json
 
 ```sh
 python3 omc_open.py send 받는주소 5 my-key.pem claims/send-1.json   # 송금도 같은 방법으로 제출
-python3 omc_open.py audit                                           # 전체 장부를 직접 재검사 (Linux와 bwrap 필요)
+python3 omc_open.py audit                                           # 전체 장부를 직접 재검사 (Linux와 bwrap 또는 Docker 필요)
 ```
 
 ## 규칙

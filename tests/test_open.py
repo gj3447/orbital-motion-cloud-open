@@ -90,5 +90,16 @@ class Chain(unittest.TestCase):
             self.ledger()
 
 
+class Sandbox(unittest.TestCase):
+    def test_broken_sandbox_is_not_a_wrong_proof(self):
+        real = o.sandbox
+        o.sandbox = lambda command, own=False: ["sh", "-c", "cat > /dev/null; echo 'bwrap: not permitted' >&2; exit 1"]
+        try:
+            with self.assertRaises(o.TooSlow):
+                o.self_test()
+        finally:
+            o.sandbox = real
+
+
 if __name__ == "__main__":
     unittest.main()
