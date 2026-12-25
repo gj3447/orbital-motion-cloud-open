@@ -402,6 +402,7 @@ class Core:
         for name, (since, _) in list(self.pool.items()):
             if now - since > POOL_SECONDS:
                 del self.pool[name]
+                self.slow[name] = now   # others drop it a moment later and must not hand it back
         for name, since in list(self.slow.items()):
             if now - since > POOL_SECONDS:
                 del self.slow[name]

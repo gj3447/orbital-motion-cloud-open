@@ -120,6 +120,24 @@ class Agreement(unittest.TestCase):
         deepest = max(self.world(seed) for seed in range(int(os.environ.get("OMC_FIRST", 0)), int(os.environ.get("OMC_FIRST", 0)) + int(os.environ.get("OMC_WORLDS", 40))))
         self.assertGreater(deepest, 0, "the test never reached a second round")
 
+    def test_a_refused_entry_does_not_circulate_forever(self):
+        with tempfile.TemporaryDirectory() as d:
+            cores = []
+            for i in range(4):   # followers: nobody puts the entry into a block
+                (Path(d) / str(i) / "chain").mkdir(parents=True)
+                (Path(d) / str(i) / "genesis.json").write_text(json.dumps(genesis([name(k) for k in range(4)])))
+                cores.append(n.Core(n.Chain(Path(d) / str(i), TASKS)))
+            cores[0].add(fake_sign(dict(kind="seal", chain=cores[0].chain.id, seal="1" * 96), name(99)))
+            for step in range(4 * n.POOL_SECONDS):   # the nodes' clocks are never at the same point
+                cores[step % 4].tick(step / 2)
+                for c in cores:
+                    for _, e in list(c.pool.values()):
+                        for other in cores:
+                            other.add(e)
+                if step == 40:
+                    self.assertTrue(all(c.pool for c in cores))
+            self.assertFalse(any(c.pool for c in cores))
+
     def test_seven_validators_and_no_liar(self):
         self.world(1, count=7)
         self.world(2, liar=False)
