@@ -5,7 +5,7 @@ Agreement follows the Tendermint algorithm (arXiv:1807.04938): with n validators
 once more than two thirds signed it, and up to (n-1)//3 dishonest or dead validators are tolerated.
 Coins never give voting power. Uses the problems, proofs and signatures of omc_open.py.
 """
-import argparse, copy, hashlib, http.client, json, os, queue, re, secrets, sys, threading, time, urllib.error, urllib.request
+import argparse, copy, decimal, hashlib, http.client, json, os, queue, random, re, secrets, sys, threading, time, urllib.error, urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +15,7 @@ from omc_open import Refused, TooSlow, need, exact, digest
 
 ADDRESS = re.compile(r"omc1[0-9a-f]{96}")
 MAX_BYTES, MAX_ENTRIES, MAX_POOL, POOL_SECONDS = 4_000_000, 50, 500, 600
+SEAL_BLOCKS = 10_000   # an unused seal is forgotten after this many blocks
 _seen = OrderedDict()
 
 
@@ -45,6 +46,26 @@ def write(path, value):
         os.close(d)
 
 
+# ---------- a small computing cost for every entry, so that flooding the network is expensive ----------
+
+def work_seed(who, body):
+    return bytes.fromhex(digest("work", [who, {k: v for k, v in body.items() if k != "work"}]))
+
+
+def work_done(seed, number):
+    """Leading zero bits reached by this number."""
+    return 384 - int.from_bytes(hashlib.sha384(seed + number.to_bytes(8, "big")).digest(), "big").bit_length()
+
+
+def with_work(who, body, bits):
+    if not bits:
+        return body
+    seed, number = work_seed(who, body), 0
+    while work_done(seed, number) < bits:
+        number += 1
+    return dict(body, work=number)
+
+
 def seal_of(who, task, proof, salt):
     return digest("seal", [who, task, proof, salt])
 
@@ -55,17 +76,19 @@ class Chain:
     def __init__(self, folder, tasks=None, lean=False):
         self.folder, self.lean = Path(folder), lean
         g = self.genesis = o.load(self.folder / "genesis.json")
-        exact(g, "coin founder network nonce supply_cap validators", "genesis")
+        first_rules = isinstance(g, dict) and "work_bits" not in g   # networks a to d
+        exact(g, "coin founder network nonce supply_cap validators" + ("" if first_rules else " commons_percent unit work_bits"), "genesis")
+        self.unit, self.bits, self.commons_percent = (1, 0, 0) if first_rules else (g["unit"], g["work_bits"], g["commons_percent"])
+        need(all(type(x) is int for x in (self.unit, self.bits, self.commons_percent)) and self.unit > 0 and 0 <= self.bits <= 64
+             and 0 <= self.commons_percent < 100, "bad rules")
         f = g["founder"]
         exact(f, "address mode percent", "founder share")
         need(type(g["supply_cap"]) is int and g["supply_cap"] > 0, "bad supply cap")
         need(type(f["percent"]) is int and 0 <= f["percent"] < 100 and f["mode"] in ("none", "genesis", "stream"), "bad founder share")
         need((f["mode"] == "none") == (f["percent"] == 0) == (f["address"] is None), "bad founder share")
         need(f["address"] is None or ADDRESS.fullmatch(f["address"]), "bad founder address")
-        v = self.validators = g["validators"]
-        need(isinstance(v, list) and v and len(set(v)) == len(v) and all(isinstance(a, str) and ADDRESS.fullmatch(a) for a in v), "bad validators")
-        self.faults = (len(v) - 1) // 3
-        self.quorum = 2 * len(v) // 3 + 1
+        self.council, self.commons, self.background, self.busy = 0, 0, None, {}
+        self.appoint(g["validators"])
         self.id = digest("genesis", g)
         self.tasks = o.tasks() if tasks is None else tasks
         self.balances, self.nonces, self.solved, self.seals = {}, {}, {}, {}
@@ -79,6 +102,21 @@ class Chain:
             n += 1
         need(len(list(self.folder.glob("chain/[0-9]*.json"))) == self.height, "a block is missing")
 
+    def appoint(self, v):
+        need(isinstance(v, list) and 0 < len(v) <= 100 and all(isinstance(a, str) and ADDRESS.fullmatch(a) for a in v) and len(set(v)) == len(v),
+             "bad validators")
+        self.validators, self.faults, self.quorum = v, (len(v) - 1) // 3, 2 * len(v) // 3 + 1
+
+    def work(self, packet):
+        """Work done for this entry; refuses too little. Needs no signature check, so it is the cheap first test."""
+        b = packet["body"]
+        if not self.bits:
+            return 0
+        need(type(b.get("work")) is int and 0 <= b["work"] < 2 ** 64, "entry carries no work")
+        done = work_done(work_seed(o.address(packet["public_key"]), b), b["work"])
+        need(done >= self.bits, "entry carries too little work")
+        return done
+
     def path(self, height):
         return self.folder / f"chain/{height:06d}.json"
 
@@ -90,6 +128,14 @@ class Chain:
 
     def check(self, task, proof):
         key = task["digest"], proof
+        if key not in self.checked and self.background:   # a node keeps working while Lean runs elsewhere
+            if key not in self.busy or self.busy[key] is not None and time.monotonic() > self.busy[key]:
+                try:
+                    self.background.put_nowait((key, task, proof))
+                    self.busy[key] = None
+                except queue.Full:
+                    pass
+            raise TooSlow("Lean is still checking this proof")
         if key not in self.checked:
             try:
                 o.check_proof(task, proof)
@@ -103,35 +149,54 @@ class Chain:
     def apply(self, packet, height, lean):
         who, b = signer(packet), packet["body"]
         need(isinstance(b, dict) and b.get("chain") == self.id, "entry belongs to another network")
-        kind = b.get("kind")
+        kind, work = b.get("kind"), " work" if self.bits else ""
+        self.work(packet)
         if kind == "seal":
-            exact(b, "chain kind seal", "seal entry")
+            exact(b, "chain kind seal" + work, "seal entry")
             need(isinstance(b["seal"], str) and re.fullmatch("[0-9a-f]{96}", b["seal"]) and (who, b["seal"]) not in self.seals, "bad or repeated seal")
             self.seals[who, b["seal"]] = height
         elif kind == "proof":
-            exact(b, "chain kind proof salt task task_digest", "proof entry")
+            exact(b, "chain kind proof salt task task_digest" + work, "proof entry")
             need(isinstance(b["task"], str) and isinstance(b["proof"], str) and isinstance(b["salt"], str), "proof entry must be text")
             t = self.tasks.get(b["task"])
             need(t and t["digest"] == b["task_digest"], "unknown or changed problem")
             need(b["task"] not in self.solved, "this problem is already solved")
             sealed = self.seals.get((who, seal_of(who, b["task"], b["proof"], b["salt"])))
-            need(sealed is not None and sealed < height, "seal this proof in an earlier block first")
+            need(sealed is not None and sealed < height <= sealed + SEAL_BLOCKS, "seal this proof in an earlier block first")
             if lean:
                 self.check(t, b["proof"])
             f = self.genesis["founder"]
-            share = t["reward"] * f["percent"] // 100 if f["mode"] == "stream" else 0
-            need(self.supply + t["reward"] <= self.genesis["supply_cap"], "supply cap reached")
-            self.mint(who, t["reward"] - share)
+            reward = t["reward"] * self.unit
+            share = reward * f["percent"] // 100 if f["mode"] == "stream" else 0
+            need(self.supply + reward <= self.genesis["supply_cap"], "supply cap reached")
+            self.mint(who, reward - share)
             self.mint(f["address"], share)
+            bonus = min(self.commons, reward)   # model users' contribution goes to whoever adds public proofs
+            self.commons -= bonus
+            self.balances[who] = self.balances.get(who, 0) + bonus
             self.solved[b["task"]] = who
-        elif kind == "transfer":
-            exact(b, "amount chain kind nonce to", "transfer entry")
+        elif kind == "council" and self.bits:
+            exact(b, "approvals chain kind validators work", "council entry")
+            need(isinstance(b["approvals"], list) and len(b["approvals"]) <= len(self.validators), "bad approvals")
+            agreed = set()
+            for p in b["approvals"]:
+                need(isinstance(p, dict) and p.get("body") == dict(kind="approve", chain=self.id, council=self.council + 1, validators=b["validators"]),
+                     "approval is for something else")
+                agreed.add(signer(p))
+            need(len(agreed & set(self.validators)) >= self.quorum, "not enough validators approved this change")
+            self.appoint(b["validators"])   # they decide from the next block on
+            self.council += 1
+        elif kind == "transfer" or kind == "payment" and self.bits:
+            exact(b, "amount chain kind nonce to" + (" memo" if kind == "payment" else "") + work, "transfer entry")
+            need(kind == "transfer" or isinstance(b["memo"], str) and re.fullmatch("[0-9a-f]{96}", b["memo"]), "bad memo")
             need(isinstance(b["to"], str) and ADDRESS.fullmatch(b["to"]) and b["to"] != who, "bad recipient")
             need(type(b["amount"]) is int and 0 < b["amount"] <= self.balances.get(who, 0), "not enough coins")
             need(type(b["nonce"]) is int and b["nonce"] == self.nonces.get(who, 0) + 1, "wrong nonce")
             self.nonces[who] = b["nonce"]
             self.balances[who] -= b["amount"]
-            self.balances[b["to"]] = self.balances.get(b["to"], 0) + b["amount"]
+            common = -(-b["amount"] * self.commons_percent // 100) if kind == "payment" else 0
+            self.commons += common
+            self.balances[b["to"]] = self.balances.get(b["to"], 0) + b["amount"] - common
         else:
             raise Refused("unknown entry kind")
 
@@ -179,7 +244,7 @@ class Chain:
     def summary(self):
         g = self.genesis
         return dict(network=g["network"], coin=g["coin"], height=self.height, head=self.head, supply=self.supply, supply_cap=g["supply_cap"],
-                    founder=g["founder"], validators=len(self.validators), quorum=self.quorum, solved=len(self.solved), balances=self.balances)
+                    founder=g["founder"], unit=self.unit, commons=self.commons, council=self.council, validators=len(self.validators), quorum=self.quorum, solved=len(self.solved), balances=self.balances)
 
 
 class Core:
@@ -188,7 +253,6 @@ class Core:
     def __init__(self, chain, key=None, send=lambda packet: None, record=None, pause=4.0):
         self.chain, self.key, self.send, self.record, self.pause = chain, key, send, record, pause
         self.me = o.address(o.public_key(key)) if key else None
-        need(self.me is None or self.me in chain.validators, "this key is not a validator of this network")
         self.pool, self.slow, self.now, self.behind = OrderedDict(), {}, 0.0, False
         self.fresh()
         if self.me and record and Path(record).exists():
@@ -207,6 +271,9 @@ class Core:
         self.locked, self.valid = [-1, None], [-1, None, []]   # [round, block] and the prevotes that prove it
         self.messages, self.results = {}, {}
         self.timer = self.last_timer = None
+
+    def votes_now(self):
+        return self.me in self.chain.validators
 
     def wait(self):
         return self.pause * (1 + self.round / 2)
@@ -237,7 +304,7 @@ class Core:
                 self.chain.after(block)
                 self.results[name] = True
             except TooSlow:
-                return False
+                return None   # no answer yet
             except (Refused, ValueError, KeyError, TypeError, AttributeError):
                 self.results[name] = False
         return self.results[name]
@@ -253,19 +320,26 @@ class Core:
         return [m for (k, n, _), m in self.messages.items() if (k, n) == (kind, r) and m["body"]["block"] == name]
 
     def add(self, packet):
-        """Take one packet from anyone. True if it is new and worth passing on."""
-        who, b = signer(packet), packet["body"]
+        """Take one packet from anyone. True if it is new and worth passing on. Cheap tests come before signatures and Lean."""
+        exact(packet, "body public_key signature", "signed packet")
+        b = packet["body"]
         need(isinstance(b, dict) and b.get("chain") == self.chain.id, "packet belongs to another network")
         kind = b.get("kind")
-        if kind in ("seal", "proof", "transfer"):
+        if kind in ("seal", "proof", "transfer", "payment", "council"):
             name = digest("entry", packet)
             if name in self.pool or name in self.slow:
                 return False
-            need(len(self.pool) < MAX_POOL, "waiting list is full")
+            work = self.chain.work(packet)
+            if len(self.pool) >= MAX_POOL:   # when crowded, more work goes first
+                least = min(self.pool, key=lambda k: self.chain.work(self.pool[k][1]))
+                need(self.chain.work(self.pool[least][1]) < work, "waiting list is full")
             self.chain.fork().apply(packet, self.chain.height + 2, False)
+            if len(self.pool) >= MAX_POOL:
+                del self.pool[least]
             self.pool[name] = self.now, packet
             return True
-        need(kind in ("proposal", "prevote", "precommit") and who in self.chain.validators, "unknown packet")
+        need(kind in ("proposal", "prevote", "precommit") and o.address(packet["public_key"]) in self.chain.validators, "unknown packet")
+        who = signer(packet)
         exact(b, "block chain height kind round" + (" valid_round proof" if kind == "proposal" else ""), kind)
         need(type(b["height"]) is int and type(b["round"]) is int, "bad numbers")
         if b["height"] != self.chain.height + 1:
@@ -301,8 +375,9 @@ class Core:
             try:
                 trial.apply(e, self.chain.height + 1, True)
             except TooSlow:
-                self.slow[name] = self.now
-                del self.pool[name]
+                if not self.chain.background:
+                    self.slow[name] = self.now
+                    del self.pool[name]
                 continue
             except Refused:
                 continue   # may become valid later, otherwise it expires
@@ -343,7 +418,7 @@ class Core:
                 name = digest("block", p["body"]["block"])
                 self.commit(dict(block=p["body"]["block"], commit=self.votes("precommit", n, name)))
                 return True
-        if not self.me:
+        if not self.votes_now():
             return False
         for n in sorted(rounds, reverse=True):   # others are already in a later round
             if n > r and len({w for _, m_round, w in self.messages if m_round == n}) > self.chain.faults:
@@ -360,7 +435,7 @@ class Core:
         pre = self.tally("prevote", r)
         if self.step == "propose":
             late = self.now >= self.timer
-            if p:
+            if p and (late or self.ok(block) is not None):
                 vr = p["body"]["valid_round"]
                 free = self.locked[0] <= vr if vr >= 0 else self.locked[0] < 0
                 good = (free or self.locked[1] == block) and self.ok(block)
@@ -409,11 +484,13 @@ def fetch(url, value=None, timeout=5):
 
 
 class Node:
-    def __init__(self, folder, key, host, port, peers, record, pause=4.0):
+    def __init__(self, folder, key, host, port, peers, record, pause=4.0, limit=200):
         self.inbox, self.peers = queue.Queue(2000), [p.rstrip("/") for p in peers]
         self.outboxes = {p: queue.Queue(500) for p in self.peers}
         self.core = Core(Chain(folder), key, self.share, record, pause)
+        self.core.chain.background = self.lean_jobs = queue.Queue(MAX_POOL)
         self.status = self.core.chain.summary()
+        self.guard, self.open, self.allowance, self.limit = threading.Lock(), {}, OrderedDict(), limit
         node = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -428,6 +505,8 @@ class Node:
                 self.wfile.write(raw)
 
             def do_GET(self):
+                if not node.allowed(self.client_address[0], 1):
+                    return self.reply(429, dict(error="too many requests, wait a little"))
                 chain, m = node.core.chain, re.fullmatch(r"/block/([1-9][0-9]{0,8})", self.path)
                 if self.path == "/status":
                     return self.reply(200, node.status)
@@ -442,6 +521,8 @@ class Node:
                 try:
                     packets = json.loads(self.rfile.read(int(size)))["packets"]
                     need(isinstance(packets, list) and len(packets) <= 500, "bad packets")
+                    if not node.allowed(self.client_address[0], 1 + len(packets)):
+                        return self.reply(429, dict(error="too many packets, wait a little"))
                     for p in packets:
                         node.inbox.put_nowait(("packet", p))
                 except queue.Full:
@@ -453,8 +534,59 @@ class Node:
             def log_message(self, *args):
                 pass
 
-        self.server = ThreadingHTTPServer((host, port), Handler)
-        self.server.daemon_threads = True
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def process_request(self, request, client):   # few connections per computer and in total
+                with node.guard:
+                    refuse = node.open.get(client[0], 0) >= 32 or sum(node.open.values()) >= 256
+                    if not refuse:
+                        node.open[client[0]] = node.open.get(client[0], 0) + 1
+                if refuse:
+                    return self.shutdown_request(request)
+                super().process_request(request, client)
+
+            def process_request_thread(self, request, client):
+                timer = threading.Timer(30, lambda: request.shutdown(2) if request.fileno() >= 0 else None)
+                timer.daemon = True
+                timer.start()   # a visitor who sends one byte at a time is cut off
+                try:
+                    super().process_request_thread(request, client)
+                finally:
+                    timer.cancel()
+                    with node.guard:
+                        node.open[client[0]] -= 1
+                        if not node.open[client[0]]:
+                            del node.open[client[0]]
+
+            def handle_error(self, request, client):
+                pass
+
+        self.server = Server((host, port), Handler)
+
+    def allowed(self, ip, cost):
+        """Each computer may send `limit` packets a second on average, and ten seconds' worth at once."""
+        with self.guard:
+            now = time.monotonic()
+            left, since = self.allowance.pop(ip, (self.limit * 10, now))
+            left = min(self.limit * 10, left + (now - since) * self.limit)
+            ok = left >= cost
+            self.allowance[ip] = left - cost * ok, now
+            if len(self.allowance) > 10000:
+                self.allowance.popitem(last=False)
+            return ok
+
+    def lean_worker(self):
+        chain = self.core.chain
+        while True:
+            key, task, proof = self.lean_jobs.get()
+            try:
+                o.check_proof(task, proof)
+                chain.checked[key] = ""
+            except TooSlow:
+                chain.busy[key] = time.monotonic() + POOL_SECONDS   # try again much later
+            except Exception as why:
+                chain.checked[key] = str(why) or "refused"
 
     def share(self, *packets):
         for box in self.outboxes.values():
@@ -485,7 +617,7 @@ class Node:
             time.sleep(.2 if found else 1)
 
     def run(self):
-        for target, args in [(self.server.serve_forever, ()), (self.sync, ()), *((self.post, (p,)) for p in self.peers)]:
+        for target, args in [(self.server.serve_forever, ()), (self.sync, ()), (self.lean_worker, ()), *((self.post, (p,)) for p in self.peers)]:
             threading.Thread(target=target, args=args, daemon=True).start()
         again = 0
         while True:
@@ -509,7 +641,8 @@ class Node:
                     print(f"block {self.core.chain.height} {self.core.chain.head[:16]}", flush=True)
             if time.monotonic() > again:   # lost packets are replaced by repetition
                 again = time.monotonic() + 2
-                current = list(self.core.messages.values()) + [e for _, e in self.core.pool.values()]
+                waiting = [e for _, e in self.core.pool.values()]   # a few at a time, so that votes are never crowded out
+                current = list(self.core.messages.values()) + random.sample(waiting, min(20, len(waiting)))
                 for i in range(0, len(current), 20):
                     self.share(*current[i:i + 20])
 
@@ -518,28 +651,71 @@ def what_changed(status, core):
     return status["height"] != core.chain.height or status.get("waiting") != len(core.pool)
 
 
+def follow(chain, node, each=lambda block: None):
+    """Fetch new blocks from a node and verify each one ourselves."""
+    while True:
+        try:
+            sealed = fetch(f"{node}/block/{chain.height + 1}")
+        except urllib.error.HTTPError as e:
+            need(e.code == 404, f"node answered {e.code}")
+            return
+        chain.accept(sealed, save=False)
+        each(sealed["block"])
+
+
+def until(chain, node, done, what):
+    for _ in range(240):
+        follow(chain, node)
+        if done():
+            return print(what, "in block", chain.height, flush=True)
+        time.sleep(.5)
+    raise Refused("no block with this entry within two minutes")
+
+
+def entry(chain, key, **body):
+    """Signed entry with the work this network asks for."""
+    return o.sign(with_work(o.address(o.public_key(key)), dict(chain=chain.id, **body), chain.bits), key)
+
+
+def coins(text, unit):
+    try:
+        value = decimal.Decimal(text) * unit
+    except decimal.InvalidOperation:
+        raise Refused("amount must be a number")
+    need(value.is_finite() and value > 0 and value == int(value), f"smallest amount is 1/{unit}")
+    return int(value)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="do", required=True)
-    p = sub.add_parser("init", help="write the genesis of a new network")
-    p.add_argument("folder"); p.add_argument("--network", required=True); p.add_argument("--coin", default="tMHC")
-    p.add_argument("--cap", type=int, default=1_000_000); p.add_argument("--validator", action="append", required=True)
-    p.add_argument("--founder"); p.add_argument("--percent", type=int, default=0); p.add_argument("--mode", choices=["none", "genesis", "stream"], default="none")
-    p = sub.add_parser("run", help="run a node; with --key it votes, without it only checks, stores and passes on")
-    p.add_argument("folder"); p.add_argument("--key"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=9640)
+
+    def command(name, text, *args):
+        p = sub.add_parser(name, help=text)
+        for x in args:
+            p.add_argument(x)
+        return p
+    p = command("init", "write the genesis of a new network", "folder")
+    p.add_argument("--network", required=True); p.add_argument("--coin", default="tMHC"); p.add_argument("--cap", type=int, default=1_000_000)
+    p.add_argument("--validator", action="append", required=True); p.add_argument("--work", type=int, default=22, help="leading zero bits per entry")
+    p.add_argument("--commons", type=int, default=10, help="percent of model payments added to proof rewards")
+    p = command("run", "run a node; a validator's --key votes, without it the node checks, stores and passes on", "folder")
+    p.add_argument("--key"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=9640)
     p.add_argument("--peer", action="append", default=[]); p.add_argument("--record", help="file that prevents double votes after a restart")
-    p = sub.add_parser("claim", help="seal a proof, wait for the block, then reveal it")
-    p.add_argument("folder"); p.add_argument("node"); p.add_argument("task"); p.add_argument("proof"); p.add_argument("key")
-    p = sub.add_parser("send", help="send coins")
-    p.add_argument("folder"); p.add_argument("node"); p.add_argument("to"); p.add_argument("amount", type=int); p.add_argument("key")
-    p = sub.add_parser("audit", help="re-check every signature, balance and proof from the first block")
-    p.add_argument("folder")
+    p.add_argument("--limit", type=int, default=200, help="packets a second accepted from one computer")
+    command("claim", "seal a proof, wait for the block, then reveal it", "folder", "node", "task", "proof", "key")
+    command("send", "send coins", "folder", "node", "to", "amount", "key")
+    p = command("approve", "validator: sign a new list of validators; writes a file", "folder", "node", "key", "out")
+    p.add_argument("--validator", action="append", required=True)
+    p = command("council", "submit a new list of validators with enough approvals", "folder", "node", "key")
+    p.add_argument("approvals", nargs="+")
+    command("audit", "re-check every signature, balance and proof from the first block", "folder")
     a = ap.parse_args(argv)
     try:
         if a.do == "init":
             need(not (Path(a.folder) / "genesis.json").exists(), "that network already exists")
-            write(Path(a.folder) / "genesis.json", dict(network=a.network, coin=a.coin, supply_cap=a.cap, nonce=secrets.token_hex(32),
-                  validators=a.validator, founder=dict(address=a.founder, percent=a.percent, mode=a.mode)))
+            write(Path(a.folder) / "genesis.json", dict(network=a.network, coin=a.coin, supply_cap=a.cap * 1000, unit=1000, nonce=secrets.token_hex(32),
+                  validators=a.validator, founder=dict(address=None, percent=0, mode="none"), work_bits=a.work, commons_percent=a.commons))
             return print(Chain(a.folder).id)
         if a.do == "audit":
             return print(json.dumps(Chain(a.folder, lean=True).summary(), indent=1))
@@ -547,45 +723,38 @@ def main(argv=None):
             if a.key and not a.record:
                 g = Chain(a.folder)
                 a.record = Path.home() / f".local/state/omc-open/{g.id[:16]}-{o.address(o.public_key(a.key))[4:20]}.json"
-            return Node(a.folder, a.key, a.host, a.port, a.peer, a.record).run()
-        chain, node = Chain(a.folder), a.node.rstrip("/")   # the folder supplies the network identity
-        who = o.address(o.public_key(a.key))
-
-        def submit(body):
-            fetch(node + "/gossip", dict(packets=[o.sign(dict(chain=chain.id, **body), a.key)]))
-
-        def until(done, what):
-            for _ in range(240):
-                while True:   # follow the node, verifying each block ourselves
-                    try:
-                        block = fetch(f"{node}/block/{chain.height + 1}")
-                    except urllib.error.HTTPError as e:
-                        need(e.code == 404, f"node answered {e.code}")
-                        break
-                    chain.accept(block, save=False)
-                if done():
-                    return print(what, "in block", chain.height)
-                time.sleep(.5)
-            raise Refused("no block with this entry within two minutes")
-
-        until(lambda: True, "synchronised")
+            return Node(a.folder, a.key, a.host, a.port, a.peer, a.record, limit=a.limit).run()
+        chain, node, who = Chain(a.folder), a.node.rstrip("/"), o.address(o.public_key(a.key))   # the folder supplies the network identity
+        submit = lambda **body: fetch(node + "/gossip", dict(packets=[entry(chain, a.key, **body)]))
+        until(chain, node, lambda: True, "synchronised")
+        if a.do == "approve":
+            need(who in chain.validators, "only a current validator can approve")
+            chain.fork().appoint(a.validator)
+            packet = o.sign(dict(kind="approve", chain=chain.id, council=chain.council + 1, validators=a.validator), a.key)
+            with open(a.out, "x", encoding="utf-8") as h:
+                h.write(json.dumps(packet, indent=1) + "\n")
+            return print("wrote", a.out)
+        if a.do == "council":
+            approvals, number = [o.load(x) for x in a.approvals], chain.council + 1
+            submit(kind="council", validators=approvals[0]["body"]["validators"], approvals=approvals)
+            return until(chain, node, lambda: chain.council >= number, "new validators")
         if a.do == "send":
             nonce = chain.nonces.get(who, 0) + 1
-            submit(dict(kind="transfer", to=a.to, amount=a.amount, nonce=nonce))
-            return until(lambda: chain.nonces.get(who, 0) >= nonce, "sent")
+            submit(kind="transfer", to=a.to, amount=coins(a.amount, chain.unit), nonce=nonce)
+            return until(chain, node, lambda: chain.nonces.get(who, 0) >= nonce, "sent")
         need(a.task in chain.tasks and a.task not in chain.solved, "unknown or already solved problem")
         t, proof, salt = chain.tasks[a.task], Path(a.proof).read_text(encoding="utf-8").rstrip(), secrets.token_hex(32)
         o.check_proof(t, proof, own=True)
         seal = seal_of(who, a.task, proof, salt)
-        submit(dict(kind="seal", seal=seal))
-        until(lambda: (who, seal) in chain.seals, "sealed")
-        submit(dict(kind="proof", task=a.task, task_digest=t["digest"], proof=proof, salt=salt))
-        until(lambda: a.task in chain.solved, "decided")
+        submit(kind="seal", seal=seal)
+        until(chain, node, lambda: (who, seal) in chain.seals, "sealed")
+        submit(kind="proof", task=a.task, task_digest=t["digest"], proof=proof, salt=salt)
+        until(chain, node, lambda: a.task in chain.solved, "decided")
         need(chain.solved[a.task] == who, "someone else solved it first")
-        print("balance", chain.balances[who])
+        print("balance", chain.balances[who] / chain.unit)
     except KeyboardInterrupt:
         pass
-    except (Refused, OSError, ValueError) as why:
+    except (Refused, OSError, ValueError, KeyError, TypeError) as why:
         sys.exit(f"refused: {why}")
 
 

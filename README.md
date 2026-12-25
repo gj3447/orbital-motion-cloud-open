@@ -5,23 +5,27 @@
 수학자와 과학자는 오래전부터 결과를 모두에게 공개하고 서로의 증명을 검사해 왔습니다. 이 프로젝트는 그 방식을 AI 시대로 옮깁니다.
 문제를 풀어 증명을 내면 컴퓨터가 검사하고, 통과한 증명은 인류 모두의 공개 자료가 되며, 푼 사람은 코인을 받습니다.
 
+**창립자 몫은 0%입니다. 만든 사람도 똑같이 기여해야만 코인을 받습니다.**
+코인으로 AI 모델에 질문하면 **이용료의 10%가 공개 증명을 푼 사람의 보상에 더해집니다.** 이 비율은 약속이 아니라 장부 규칙입니다.
+
 *An open research network anyone can join. Solve a Lean problem with your own computer and any AI model, and the proof becomes public.
 Accepted proofs earn coins on a post-quantum signed ledger that anyone can re-check from the first block. This is a test network:
 its coin has no monetary value and is not for sale.*
 
 ## 지금 상태
 
-시험망 `test-1`입니다. 코인 이름은 **tMHC**이고 **돈으로 바꿀 수 없으며 판매하지 않습니다.** 본 코인으로 바꿔 준다는 약속도 없습니다.
+시험망 `test-1`과 여러 검사자가 합의하는 P2P 시험망 [`open-1`](networks/README.md)이 있습니다. 코인 이름은 **tMHC**이고 **돈으로 바꿀 수 없으며 판매하지 않습니다.** 본 코인으로 바꿔 준다는 약속도 없습니다.
 
 | 되는 것 | 아직 안 되는 것 |
 |---|---|
-| Lean 증명 문제 풀기, 통과하면 코인 발행 | 코인으로 AI 모델 이용하기 |
+| Lean 증명 문제 풀기, 통과하면 코인 발행 | 돈으로 거래되는 본 코인 |
+| [코인을 내고 다른 참여자의 AI 모델에 질문하기](networks/README.md#코인으로-ai-모델-쓰기) | 답이 약속한 모델에서 나왔는지 증명하기 |
 | 양자내성 서명(ML-DSA-65, FIPS 204)으로 송금 | 서로 모르는 사람들이 검사자를 맡는 것. `test-1`은 검사자 한 명이 블록에 서명합니다 |
-| [P2P 후보 시험망 4개](networks/README.md): 검사자 4명의 합의로 블록 확정 | 항상 켜져 있는 공개 노드 |
+| [P2P 시험망](networks/README.md): 검사자 4명의 합의로 블록 확정, 대량 제출 방지 | 항상 켜져 있는 공개 노드 |
 | 누구나 첫 블록부터 서명, 잔액, 증명을 다시 검사 | 모인 증명으로 공개 모델 학습하기 |
 
 검사자는 가짜 증명을 통과시키거나 남의 코인을 옮길 수 없습니다. 그러면 여러분의 `audit`가 실패합니다.
-다만 제출물을 늦게 넣거나 빼놓을 수 있고, 장부를 과거 시점부터 다시 쓸 수도 있습니다. 그래서 여러 검사자가 합의하는 [P2P 후보 시험망](networks/README.md)을 따로 만들었습니다.
+다만 제출물을 늦게 넣거나 빼놓을 수 있고, 장부를 과거 시점부터 다시 쓸 수도 있습니다. 그래서 여러 검사자가 합의하는 [P2P 시험망](networks/README.md)을 따로 만들었습니다. **[검사자를 찾고 있습니다.](VALIDATORS.md)**
 
 ## 참여하기
 

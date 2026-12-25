@@ -1,10 +1,11 @@
-import json, os, random, socket, subprocess, sys, tempfile, time, unittest
+import json, os, random, socket, subprocess, sys, tempfile, threading, time, unittest, urllib.error
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import omc_open as o
+import omc_model
 import omc_node as n
 
 TASK = dict(title="t", name="goal", context="", statement="theorem goal (a b : Nat) : a + b = b + a", reward=10)
@@ -268,6 +269,212 @@ class RealNodes(Rules):
         wait(lambda: len({node(i).get("head") for i in range(5)}) == 1 and node(2)["height"] == 3)
         self.assertEqual(node(4)["balances"], {self.who["ann"]: 3, self.who["bob"]: 2, self.who["founder"]: 5})
         self.assertEqual(run("audit", d / "4").returncode, 0)
+
+
+def open_genesis(validators, bits=8):
+    return dict(genesis(validators, cap=1_000_000), unit=1000, work_bits=bits, commons_percent=10)
+
+
+class OpenRules(unittest.TestCase):
+    """Work, model payments and the hand-over of validators."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.keys = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        for k in ("v0", "v1", "v2", "v3", "w0", "w1", "w2", "ann", "bob"):
+            o.openssl("genpkey", "-algorithm", "ML-DSA-65", "-out", cls.keys / k)
+        cls.who = {k.name: o.address(o.public_key(k)) for k in cls.keys.iterdir()}
+
+    def setUp(self):
+        d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (d / "genesis.json").write_text(json.dumps(open_genesis([self.who[f"v{i}"] for i in range(4)])))
+        self.c = n.Chain(d, TASKS)
+
+    def put(self, *entries, voters=("v0", "v1", "v2")):
+        c = self.c
+        block = dict(kind="block", chain=c.id, height=c.height + 1, previous=c.head, entries=list(entries))
+        c.accept(dict(block=block, commit=[o.sign(dict(kind="precommit", chain=c.id, height=c.height + 1, round=0, block=o.digest("block", block)),
+                                                  self.keys / v) for v in voters]))
+
+    def entry(self, who, **body):
+        return n.entry(self.c, self.keys / who, **body)
+
+    def earn(self, who):
+        self.put(self.entry(who, kind="seal", seal=n.seal_of(self.who[who], "1", "  omega", "s")))
+        self.put(self.entry(who, kind="proof", task="1", task_digest=TASKS["1"]["digest"], proof="  omega", salt="s"))
+
+    def test_work_is_required_and_personal(self):
+        good = self.entry("ann", kind="seal", seal="0" * 96)
+        body = good["body"]
+        seed = n.work_seed(self.who["ann"], body)
+        lazy = next(i for i in range(99) if n.work_done(seed, i) < 8)
+        for bad in (o.sign(dict(body, work=lazy), self.keys / "ann"), o.sign({k: v for k, v in body.items() if k != "work"}, self.keys / "ann"),
+                    o.sign(dict(body, work=-1), self.keys / "ann"), o.sign(dict(body, seal="1" * 96), self.keys / "ann")):
+            with self.assertRaises(o.Refused):
+                self.put(bad)
+        if n.work_done(n.work_seed(self.who["bob"], body), body["work"]) < 8:
+            with self.assertRaises(o.Refused):
+                self.put(o.sign(body, self.keys / "bob"))
+        self.put(good)
+
+    def test_a_crowded_list_prefers_more_work(self):
+        core = n.Core(self.c)
+        packets = [self.entry("ann", kind="seal", seal=f"{i:096x}") for i in range(12)]
+        packets.sort(key=self.c.work)
+        with mock.patch.object(n, "MAX_POOL", 3):
+            for p in packets[:3]:
+                core.add(p)
+            self.assertTrue(core.add(packets[-1]))
+            self.assertNotIn(packets[0], [e for _, e in core.pool.values()])
+            with self.assertRaises(o.Refused):
+                core.add(packets[0])
+            self.assertEqual(len(core.pool), 3)
+
+    def test_payment_feeds_proof_rewards(self):
+        self.earn("ann")
+        self.assertEqual(self.c.balances[self.who["ann"]], 10_000)
+        self.put(self.entry("ann", kind="payment", to=self.who["bob"], amount=4_000, nonce=1, memo="0" * 96))
+        self.assertEqual((self.c.balances[self.who["bob"]], self.c.commons), (3_600, 400))
+        self.c.tasks = dict(TASKS, **{"2": TASKS["1"]})
+        self.put(self.entry("bob", kind="seal", seal=n.seal_of(self.who["bob"], "2", "  omega", "s")))
+        self.put(self.entry("bob", kind="proof", task="2", task_digest=TASKS["1"]["digest"], proof="  omega", salt="s"))
+        self.assertEqual((self.c.balances[self.who["bob"]], self.c.commons), (14_000, 0))
+        self.assertEqual(sum(self.c.balances.values()) + self.c.commons, self.c.supply)
+
+    def test_council(self):
+        new = [self.who[k] for k in ("v0", "w0", "w1", "w2")]
+        yes = lambda k, number=1, v=new: o.sign(dict(kind="approve", chain=self.c.id, council=number, validators=v), self.keys / k)
+        change = lambda *approvals: self.entry("ann", kind="council", validators=new, approvals=list(approvals))
+        for bad in ((yes("v0"), yes("v1")), (yes("v0"), yes("v0"), yes("v0")), (yes("v0"), yes("v1"), yes("w0")),
+                    (yes("v0"), yes("v1"), yes("v2", 2)), (yes("v0"), yes("v1"), yes("v2", v=new[:2]))):
+            with self.assertRaises(o.Refused):
+                self.put(change(*bad))
+        done = change(yes("v0"), yes("v1"), yes("v2"))
+        self.put(done)
+        e = self.entry("ann", kind="seal", seal="0" * 96)
+        with self.assertRaises(o.Refused):
+            self.put(e)                                   # the old validators no longer decide
+        with self.assertRaises(o.Refused):
+            self.put(done, voters=("w0", "w1", "w2"))     # and the change cannot be replayed
+        self.put(e, voters=("w0", "w1", "w2"))
+        self.assertEqual(n.Chain(self.c.folder, TASKS).validators, new)
+
+    def test_waiting_for_lean_is_not_a_no(self):
+        core = n.Core(self.c, self.keys / "v0")
+        core.tick(0)
+        self.c.background = n.queue.Queue(5)
+        self.put(self.entry("ann", kind="seal", seal=n.seal_of(self.who["ann"], "1", "  omega", "s")))
+        core.fresh()
+        self.c.lean = True
+        proof = self.entry("ann", kind="proof", task="1", task_digest=TASKS["1"]["digest"], proof="  omega", salt="s")
+        block = dict(kind="block", chain=self.c.id, height=2, previous=self.c.head, entries=[proof])
+        r = next(r for r in range(4) if core.proposer(r) != core.me)
+        leader = next(k for k in self.keys.iterdir() if self.who[k.name] == core.proposer(r))
+        core.start(r)
+        core.add(o.sign(dict(kind="proposal", chain=self.c.id, height=2, round=r, block=block, valid_round=-1, proof=[]), leader))
+        core.tick(1)
+        self.assertEqual(core.step, "propose")            # Lean has not answered: neither yes nor no
+        key, *_ = self.c.background.get_nowait()
+        self.c.checked[key] = ""
+        core.tick(1.2)
+        self.assertEqual(core.messages["prevote", r, core.me]["body"]["block"], o.digest("block", block))
+
+
+class OpenNodes(OpenRules):
+    """A real network under a flood, with paid questions and new validators taking over."""
+    test_work_is_required_and_personal = test_a_crowded_list_prefers_more_work = test_payment_feeds_proof_rewards = None
+    test_council = test_waiting_for_lean_is_not_a_no = None
+
+    def test_everything_together(self):
+        d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        socks = [socket.socket() for _ in range(8)]
+        for s in socks:
+            s.bind(("127.0.0.1", 0))
+        ports = [s.getsockname()[1] for s in socks]
+        for s in socks:
+            s.close()
+        names = ["v0", "v1", "v2", "v3", "w0", "w1", "w2"]
+        g = open_genesis([self.who[k] for k in names[:4]], bits=10)
+        running = {}
+        self.addCleanup(lambda: [(p.kill(), p.wait()) for p in running.values()])
+        for i in range(8):
+            (d / str(i)).mkdir()
+            (d / str(i) / "genesis.json").write_text(json.dumps(g))
+        for i, k in enumerate(names):
+            peers = [x for j in range(7) if j != i for x in ("--peer", f"http://127.0.0.1:{ports[j]}")]
+            running[k] = subprocess.Popen([sys.executable, ROOT / "omc_node.py", "run", d / str(i), "--key", self.keys / k, "--limit", "2000",
+                                           "--record", d / f"r{i}", "--port", str(ports[i]), *peers], stdout=subprocess.DEVNULL)
+        url = [f"http://127.0.0.1:{p}" for p in ports]
+
+        def run(*args):
+            p = subprocess.run([sys.executable, ROOT / "omc_node.py", *map(str, args)], capture_output=True, text=True, timeout=100)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return p.stdout
+
+        end = time.time() + 30
+        while True:
+            try:
+                n.fetch(url[0] + "/status"), n.fetch(url[6] + "/status")
+                break
+            except OSError:
+                self.assertLess(time.time(), end)
+                time.sleep(.2)
+        chain, stop, sent = n.Chain(d / "7"), threading.Event(), [0, 0]
+        junk = [o.sign(dict(kind="seal", chain=chain.id, seal=f"{i:096x}", work=0), self.keys / "bob") for i in range(20)]
+
+        def flood():   # packets without work, wrong votes and broken text, as fast as possible
+            while not stop.is_set():
+                for u in url[:7]:
+                    try:
+                        n.fetch(u + "/gossip", dict(packets=(junk + [None, 3, {"body": []}, {"body": {"chain": chain.id, "kind": "prevote"}}]) * 10), timeout=2)
+                        sent[0] += 1
+                    except (OSError, o.Refused):
+                        sent[1] += 1
+        attacker = threading.Thread(target=flood, daemon=True)
+        attacker.start()
+        try:
+            (d / "proof").write_text(o.load(ROOT / "chain/000001.json")["body"]["entries"][0]["body"]["proof"])
+            self.assertIn("balance 10", run("claim", d / "7", url[5], "001", d / "proof", self.keys / "ann"))
+        finally:
+            stop.set()
+            attacker.join()
+        self.assertGreater(sum(sent), 50)
+        self.assertEqual(n.fetch(url[0] + "/status")["waiting"], 0)   # none of the junk was kept
+
+        calls = []
+        provider = omc_model.Provider(d / "7", url[1], self.keys / "bob", "0.5", "test", ask=lambda q: calls.append(q) or "answer to " + q)
+        server = provider.server("127.0.0.1", 0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        at = f"http://127.0.0.1:{server.server_address[1]}"
+        with self.assertRaises(o.Refused):
+            omc_model.ask(d / "7", url[0], at, self.keys / "ann", "hi", "0.4", d / "receipt")   # above my limit
+        with self.assertRaises(o.Refused):
+            omc_model.ask(d / "7", url[0], at, self.keys / "w0", "hi", "1", d / "poor")         # no coins
+        works, provider.ask = provider.ask, mock.Mock(side_effect=OSError("model is down"))
+        with self.assertRaises(urllib.error.HTTPError):
+            omc_model.ask(d / "7", url[0], at, self.keys / "ann", "hi", "0.5", d / "receipt")
+        self.assertEqual(n.fetch(url[0] + "/status")["balances"][self.who["ann"]], 10_000)   # no answer, no charge
+        provider.ask = works
+        for _ in range(2):   # the second time only fetches the answer again
+            self.assertEqual(omc_model.ask(d / "7", url[0], at, self.keys / "ann", "hi", "0.5", d / "receipt"), "answer to hi")
+        self.assertEqual(calls, ["hi"])
+        cheat = o.load(d / "receipt")
+        with self.assertRaises(urllib.error.HTTPError):
+            n.fetch(at + "/ask", dict(cheat, question="another question"))
+        status = n.fetch(url[0] + "/status")
+        self.assertEqual((status["balances"][self.who["ann"]], status["balances"][self.who["bob"]], status["commons"]), (9500, 450, 50))
+
+        new = [x for k in ("v0", "w0", "w1", "w2") for x in ("--validator", self.who[k])]
+        for k in ("v0", "v1", "v2"):
+            run("approve", d / "7", url[0], self.keys / k, d / f"yes-{k}", *new)
+        run("council", d / "7", url[0], self.keys / "ann", *(d / f"yes-{k}" for k in ("v0", "v1", "v2")))
+        for k in ("v1", "v2", "v3"):   # the old ones leave; the new ones carry on alone
+            running[k].kill()
+            running.pop(k).wait()
+        self.assertIn("sent", run("send", d / "7", url[0], self.who["bob"], "0.25", self.keys / "ann"))
+        run("audit", d / "4")
 
 
 if __name__ == "__main__":
