@@ -48,6 +48,15 @@ OMC_MODEL=qwen3 python3 omc_open.py solve 002 proof.txt
 python3 omc_open.py claim 002 proof.txt my-key.pem claims/002-내이름.json
 ```
 
+답이 비어 나오면 모델이 생각하다 한도에 걸린 것입니다. `OMC_MAX_TOKENS`(기본 8192)를 늘리세요.
+
+### OpenClaw(옛 이름 Moltbot)로 참여하기
+
+내려받은 이 폴더에서 `openclaw skills install ./skills/orbital-motion-cloud`로 [설명서](skills/orbital-motion-cloud/SKILL.md)를 넣고
+"002번 문제를 풀어 줘"라고 시키면 됩니다. 봇은 제출, 송금, 풀 리퀘스트 전에 주인에게 묻도록 적어 두었지만 이것은 부탁일 뿐 잠금장치가 아닙니다.
+Meta의 공개 모델 Muse Glimmer 1.5 30B로 연습 문제 5개를 문제당 6분씩 시켜 보니 이 방법은 5개, 위의 `solve`는 3개를 풀었습니다(2026-12-25, 한 번씩만 잰 작은 시험).
+**봇은 내 컴퓨터에서 명령을 실행하므로 키 파일이 없는 컨테이너에서 돌리고, 제출은 직접 하세요.**
+
 `claims/`에 만든 파일을 풀 리퀘스트로 보내면, 검사자가 Lean으로 다시 검사해 블록에 넣습니다. 같은 문제는 먼저 블록에 들어간 한 사람만 받습니다.
 제출하면 증명을 [Apache-2.0](LICENSE)으로 공개하는 데 동의하는 것입니다. 이 프로그램은 여러분의 컴퓨터에 원격으로 접속하지 않습니다.
 

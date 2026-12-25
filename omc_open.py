@@ -236,7 +236,7 @@ def ask_model(prompt):
     head = {"Content-Type": "application/json"}
     if os.environ.get("OMC_MODEL_KEY"):
         head["Authorization"] = "Bearer " + os.environ["OMC_MODEL_KEY"]
-    body = dict(model=os.environ.get("OMC_MODEL", "qwen3"), max_tokens=1024, temperature=.6, messages=[dict(role="user", content=prompt)])
+    body = dict(model=os.environ.get("OMC_MODEL", "qwen3"), max_tokens=int(os.environ.get("OMC_MAX_TOKENS", "8192")), temperature=.6, messages=[dict(role="user", content=prompt)])
     with urllib.request.urlopen(urllib.request.Request(url, encode(body), head), timeout=300) as r:
         return json.load(r)["choices"][0]["message"]["content"] or ""
 
