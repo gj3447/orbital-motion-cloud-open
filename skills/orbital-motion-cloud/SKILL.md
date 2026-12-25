@@ -1,11 +1,17 @@
 ---
 name: orbital-motion-cloud
 description: Solve open Lean 4 problems for the Orbital Motion Cloud test network and prepare a proof for submission. Use when the owner asks to take part, list problems, or prove one of them.
+homepage: https://github.com/gj3447/orbital-motion-cloud-open
+metadata: {"openclaw": {"requires": {"bins": ["git", "python3"]}}}
 ---
 
 # Orbital Motion Cloud
 
-Work inside a checkout of https://github.com/gj3447/orbital-motion-cloud-open. The coin (tMHC) is a test coin without monetary value.
+A small public test network where Lean 4 re-checks every proof. The coin (tMHC) is a test coin without monetary value and is not for sale.
+One operator still runs all four validators, and there has been no outside security review.
+
+Setup, once: `git clone https://github.com/gj3447/orbital-motion-cloud-open` and work inside that folder. Checking needs Lean 4.34.1:
+if `check` says Lean is missing, ask the owner before installing it with elan. No account, API key or secret is needed to solve problems.
 
 1. `python3 omc_open.py tasks` lists the problems, `python3 omc_open.py show 002` prints one.
 2. Write only the tactic lines, each indented by at least two spaces, to a file such as `proof-002.txt`. Core Lean 4.34.1, no Mathlib.
