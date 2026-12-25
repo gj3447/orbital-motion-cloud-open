@@ -1,9 +1,10 @@
-# P2P 후보 시험망
+# P2P 시험망
 
-`omc_node.py`로 만든 시험망 4개입니다. 창립자 몫만 다르고 나머지 규칙은 같습니다. 어느 것을 쓸지는 **아직 정하지 않았습니다.**
+`omc_node.py`로 만든 시험망 4개입니다. 창립자 몫만 다르고 나머지 규칙은 같습니다.
+**2026-12-25에 창립자 몫이 없는 `d-no-founder`로 정했습니다.** 나머지 셋은 비교 기록이며 이어 가지 않습니다.
 코인은 모두 시험용 tMHC이며 돈으로 바꿀 수 없고 판매하지 않습니다.
 
-*Four candidate test networks that differ only in the founder share. Blocks need signatures from 3 of 4 validators, all ML-DSA-65.
+*Four test networks that differ only in the founder share. `d-no-founder` was chosen: no founder share, no premine. Blocks need signatures from 3 of 4 validators, all ML-DSA-65.
 At present one operator holds all four validator keys, so these networks are not decentralised yet.*
 
 네 곳에서 똑같이 문제 하나(10 tMHC)를 풀고 창립자 주소로 1 tMHC를 보내 봤습니다. 아래는 송금 전 잔액입니다.
@@ -13,7 +14,7 @@ At present one operator holds all four validator keys, so these networks are not
 | `a-genesis-50` | 총량의 50%를 시작할 때 | 10 | 500,000 | 99.998% |
 | `b-stream-50` | 발행될 때마다 50% | 5 | 5 | 50% |
 | `c-stream-20` | 발행될 때마다 20% | 8 | 2 | 20% |
-| `d-no-founder` | 없음 | 10 | 0 | 0% |
+| **`d-no-founder` (선택)** | 없음 | 10 | 0 | 0% |
 
 ## 블록이 만들어지는 방법
 
@@ -26,7 +27,7 @@ At present one operator holds all four validator keys, so these networks are not
 ## 직접 확인하고 돌려 보기
 
 ```sh
-python3 omc_node.py audit networks/b-stream-50        # 서명, 잔액, 증명을 첫 블록부터 재검사
+python3 omc_node.py audit networks/d-no-founder       # 서명, 잔액, 증명을 첫 블록부터 재검사
 
 python3 omc_node.py init my-net --network my-net --validator 주소1 --validator 주소2 --validator 주소3 --validator 주소4
 python3 omc_node.py run my-net --key v1.pem --port 9641 --peer http://127.0.0.1:9642 --peer http://127.0.0.1:9643 --peer http://127.0.0.1:9644
