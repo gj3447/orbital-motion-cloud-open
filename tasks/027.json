@@ -1,0 +1,7 @@
+{
+ "title": "A binary counter adds one",
+ "name": "value_inc",
+ "context": "def value : List Bool → Nat\n  | [] => 0\n  | b :: bs => (if b then 1 else 0) + 2 * value bs\n\ndef inc : List Bool → List Bool\n  | [] => [true]\n  | false :: bs => true :: bs\n  | true :: bs => false :: inc bs\n",
+ "statement": "theorem value_inc (bs : List Bool) : value (inc bs) = value bs + 1",
+ "reward": 20
+}

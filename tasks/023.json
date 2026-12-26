@@ -1,0 +1,7 @@
+{
+ "title": "Mirroring twice changes nothing",
+ "name": "mirror_mirror",
+ "context": "inductive Tree where\n  | leaf : Tree\n  | node : Tree → Nat → Tree → Tree\n\ndef mirror : Tree → Tree\n  | .leaf => .leaf\n  | .node l v r => .node (mirror r) v (mirror l)\n",
+ "statement": "theorem mirror_mirror (t : Tree) : mirror (mirror t) = t",
+ "reward": 10
+}

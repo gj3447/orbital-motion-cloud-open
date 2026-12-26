@@ -1,0 +1,7 @@
+{
+ "title": "Reversing twice changes nothing",
+ "name": "rev_rev",
+ "context": "def rev : List Nat → List Nat\n  | [] => []\n  | x :: xs => rev xs ++ [x]\n",
+ "statement": "theorem rev_rev (xs : List Nat) : rev (rev xs) = xs",
+ "reward": 20
+}

@@ -1,0 +1,7 @@
+{
+ "title": "Splitting a list at a value keeps its length",
+ "name": "length_split",
+ "context": "def below (a : Nat) : List Nat → List Nat\n  | [] => []\n  | x :: xs => if x < a then x :: below a xs else below a xs\n\ndef above (a : Nat) : List Nat → List Nat\n  | [] => []\n  | x :: xs => if x < a then above a xs else x :: above a xs\n",
+ "statement": "theorem length_split (a : Nat) (xs : List Nat) : (below a xs).length + (above a xs).length = xs.length",
+ "reward": 20
+}

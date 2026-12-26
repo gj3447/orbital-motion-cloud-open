@@ -1,0 +1,7 @@
+{
+ "title": "A tree is never higher than its size",
+ "name": "height_le_size",
+ "context": "inductive Tree where\n  | leaf : Tree\n  | node : Tree → Nat → Tree → Tree\n\ndef size : Tree → Nat\n  | .leaf => 0\n  | .node l _ r => size l + 1 + size r\n\ndef height : Tree → Nat\n  | .leaf => 0\n  | .node l _ r => max (height l) (height r) + 1\n",
+ "statement": "theorem height_le_size (t : Tree) : height t ≤ size t",
+ "reward": 10
+}

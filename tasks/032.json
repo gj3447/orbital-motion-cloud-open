@@ -1,0 +1,7 @@
+{
+ "title": "The maximum of a joined list",
+ "name": "big_append",
+ "context": "def big : List Nat → Nat\n  | [] => 0\n  | x :: xs => max x (big xs)\n",
+ "statement": "theorem big_append (xs ys : List Nat) : big (xs ++ ys) = max (big xs) (big ys)",
+ "reward": 10
+}

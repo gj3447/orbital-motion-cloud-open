@@ -1,0 +1,7 @@
+{
+ "title": "Interleaving keeps the length",
+ "name": "length_weave",
+ "context": "def weave : List Nat → List Nat → List Nat\n  | [], ys => ys\n  | xs, [] => xs\n  | x :: xs, y :: ys => x :: y :: weave xs ys\n",
+ "statement": "theorem length_weave (xs ys : List Nat) : (weave xs ys).length = xs.length + ys.length",
+ "reward": 20
+}

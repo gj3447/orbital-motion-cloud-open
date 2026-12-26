@@ -1,0 +1,7 @@
+{
+ "title": "Six times the sum of squares",
+ "name": "squares_sum",
+ "context": "def squares : Nat → Nat\n  | 0 => 0\n  | n + 1 => squares n + (n + 1) * (n + 1)\n",
+ "statement": "theorem squares_sum (n : Nat) : 6 * squares n = n * (n + 1) * (2 * n + 1)",
+ "reward": 20
+}

@@ -1,0 +1,7 @@
+{
+ "title": "A small compiler is correct",
+ "name": "run_compile",
+ "context": "inductive Exp where\n  | num : Nat → Exp\n  | add : Exp → Exp → Exp\n\ninductive Op where\n  | push : Nat → Op\n  | plus : Op\n\ndef eval : Exp → Nat\n  | .num n => n\n  | .add a b => eval a + eval b\n\ndef compile : Exp → List Op\n  | .num n => [.push n]\n  | .add a b => compile a ++ compile b ++ [.plus]\n\ndef run : List Op → List Nat → List Nat\n  | [], s => s\n  | .push n :: c, s => run c (n :: s)\n  | .plus :: c, y :: x :: s => run c ((x + y) :: s)\n  | .plus :: c, s => run c s\n",
+ "statement": "theorem run_compile (e : Exp) : run (compile e) [] = [eval e]",
+ "reward": 30
+}

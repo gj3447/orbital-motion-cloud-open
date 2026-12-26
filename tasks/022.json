@@ -1,0 +1,7 @@
+{
+ "title": "Mirroring keeps the size",
+ "name": "size_mirror",
+ "context": "inductive Tree where\n  | leaf : Tree\n  | node : Tree → Nat → Tree → Tree\n\ndef mirror : Tree → Tree\n  | .leaf => .leaf\n  | .node l v r => .node (mirror r) v (mirror l)\n\ndef size : Tree → Nat\n  | .leaf => 0\n  | .node l _ r => size l + 1 + size r\n",
+ "statement": "theorem size_mirror (t : Tree) : size (mirror t) = size t",
+ "reward": 10
+}

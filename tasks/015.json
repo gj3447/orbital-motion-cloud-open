@@ -1,0 +1,7 @@
+{
+ "title": "Fibonacci numbers after the first are positive",
+ "name": "fib_positive",
+ "context": "def fib : Nat → Nat\n  | 0 => 0\n  | 1 => 1\n  | n + 2 => fib (n + 1) + fib n\n",
+ "statement": "theorem fib_positive (n : Nat) : 0 < fib (n + 1)",
+ "reward": 10
+}

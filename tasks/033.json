@@ -1,0 +1,7 @@
+{
+ "title": "Parity of a sum",
+ "name": "even_add",
+ "context": "def even : Nat → Bool\n  | 0 => true\n  | n + 1 => !even n\n",
+ "statement": "theorem even_add (m n : Nat) : even (m + n) = (even m == even n)",
+ "reward": 20
+}

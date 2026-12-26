@@ -1,0 +1,7 @@
+{
+ "title": "Reversing with an accumulator is correct",
+ "name": "go_reverse",
+ "context": "def go : List Nat → List Nat → List Nat\n  | [], acc => acc\n  | x :: xs, acc => go xs (x :: acc)\n",
+ "statement": "theorem go_reverse (xs : List Nat) : go xs [] = xs.reverse",
+ "reward": 20
+}

@@ -1,0 +1,7 @@
+{
+ "title": "Dealing a list into two hands keeps the total",
+ "name": "total_deal",
+ "context": "def total : List Nat → Nat\n  | [] => 0\n  | x :: xs => x + total xs\n\ndef left : List Nat → List Nat\n  | [] => []\n  | [x] => [x]\n  | x :: _ :: xs => x :: left xs\n\ndef right : List Nat → List Nat\n  | [] => []\n  | [_] => []\n  | _ :: y :: xs => y :: right xs\n",
+ "statement": "theorem total_deal (xs : List Nat) : total (left xs) + total (right xs) = total xs",
+ "reward": 20
+}

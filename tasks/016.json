@@ -1,0 +1,7 @@
+{
+ "title": "The Fibonacci addition law",
+ "name": "fib_add",
+ "context": "def fib : Nat → Nat\n  | 0 => 0\n  | 1 => 1\n  | n + 2 => fib (n + 1) + fib n\n",
+ "statement": "theorem fib_add (m n : Nat) : fib (m + n + 1) = fib (m + 1) * fib (n + 1) + fib m * fib n",
+ "reward": 30
+}

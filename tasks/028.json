@@ -1,0 +1,7 @@
+{
+ "title": "A binary number is below its power of two",
+ "name": "value_lt",
+ "context": "def value : List Bool → Nat\n  | [] => 0\n  | b :: bs => (if b then 1 else 0) + 2 * value bs\n",
+ "statement": "theorem value_lt (bs : List Bool) : value bs < 2 ^ bs.length",
+ "reward": 20
+}

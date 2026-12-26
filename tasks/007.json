@@ -1,0 +1,7 @@
+{
+ "title": "Reversing a joined list",
+ "name": "rev_append",
+ "context": "def rev : List Nat → List Nat\n  | [] => []\n  | x :: xs => rev xs ++ [x]\n",
+ "statement": "theorem rev_append (xs ys : List Nat) : rev (xs ++ ys) = rev ys ++ rev xs",
+ "reward": 10
+}

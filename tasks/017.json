@@ -1,0 +1,7 @@
+{
+ "title": "Counting in a joined list",
+ "name": "count_append",
+ "context": "def count (a : Nat) : List Nat → Nat\n  | [] => 0\n  | x :: xs => (if x = a then 1 else 0) + count a xs\n",
+ "statement": "theorem count_append (a : Nat) (xs ys : List Nat) : count a (xs ++ ys) = count a xs + count a ys",
+ "reward": 10
+}

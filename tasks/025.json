@@ -1,0 +1,7 @@
+{
+ "title": "A tree has one more leaf than nodes",
+ "name": "leaves_size",
+ "context": "inductive Tree where\n  | leaf : Tree\n  | node : Tree → Nat → Tree → Tree\n\ndef size : Tree → Nat\n  | .leaf => 0\n  | .node l _ r => size l + 1 + size r\n\ndef leaves : Tree → Nat\n  | .leaf => 1\n  | .node l _ r => leaves l + leaves r\n",
+ "statement": "theorem leaves_size (t : Tree) : leaves t = size t + 1",
+ "reward": 10
+}
