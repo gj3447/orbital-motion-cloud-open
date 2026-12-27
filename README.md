@@ -44,6 +44,8 @@ The test coin has no monetary value. Anyone can independently verify and reuse a
 
 [ML-DSA는 NIST FIPS 204에 표준화된 전자서명](https://csrc.nist.gov/pubs/fips/204/final)입니다. 양자내성 서명만으로 통신이 암호화되거나 전체 시스템의 안전성이 입증되지는 않습니다. tMHC 결제는 시험망 이용료이며 금전 기부나 투자 상품으로 취급하지 않습니다.
 
+**운영자가 자리를 비우면 어떻게 될까요?** [검사자 이관 점검](VALIDATORS.md#handoff)에서 같은 장부와 문제를 보관했는지, 한 운영자나 장비가 빠져도 다음 블록에 필요한 표가 남는지 먼저 확인할 수 있습니다. 현재 망의 실제 운영 주체는 여전히 한 명입니다.
+
 ## 참여하기
 
 Linux에서는 아래 두 줄이 준비를 끝냅니다. [`setup.sh`](setup.sh)는 `sudo` 없이 OpenSSL과 설정을 이 폴더의 `.omc/`에, Lean을 `~/.elan`에 넣습니다.

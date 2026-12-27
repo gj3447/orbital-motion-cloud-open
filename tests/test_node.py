@@ -5,6 +5,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import omc_open as o
+import omc_handoff as handoff
 import omc_model
 from omc_commons import Commons
 import omc_node as n
@@ -300,7 +301,7 @@ class OpenRules(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.keys = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        for k in ("v0", "v1", "v2", "v3", "w0", "w1", "w2", "ann", "bob"):
+        for k in ("v0", "v1", "v2", "v3", "w0", "w1", "w2", "ann", "bob", "other-model", "kim"):
             o.openssl("genpkey", "-algorithm", "ML-DSA-65", "-out", cls.keys / k)
         cls.who = {k.name: o.address(o.public_key(k)) for k in cls.keys.iterdir()}
 
@@ -471,6 +472,69 @@ class OpenRules(unittest.TestCase):
         self.assertEqual(core.messages["prevote", r, core.me]["body"]["block"], o.digest("block", block))
 
 
+class Handoff(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.keys = [self.d / str(i) for i in range(5)]
+        for key in self.keys:
+            o.openssl("genpkey", "-algorithm", "ML-DSA-65", "-out", key)
+        self.addresses = [o.address(o.public_key(key)) for key in self.keys]
+        n.write(self.d / "genesis.json", open_genesis(self.addresses[:4]))
+        self.c = n.Chain(self.d, TASKS, lean=True)
+
+    def plan(self, operators="abcd", machines="abcd"):
+        plan = handoff.draft(self.c)
+        for seat, operator, machine in zip(plan["seats"], operators, machines):
+            seat.update(operator=operator, machine=machine)
+        return plan
+
+    def test_missing_groups_and_removal(self):
+        unknown = handoff.Plan(self.c, handoff.draft(self.c)).check([])
+        self.assertEqual(unknown["holds"], ["operator_unknown", "machine_unknown", "missing_readiness"])
+        for owners, machines, remaining in [("aaaa", "xxxy", (0, 1)), ("aaaa", "xyzw", (0, 3)),
+                                             ("aabc", "xyzw", (2, 3)), ("abcd", "xxyz", (3, 2)),
+                                             ("abcd", "xyzw", (3, 3))]:
+            plan = handoff.Plan(self.c, self.plan(owners, machines))
+            self.assertEqual(tuple(plan.groups[g]["remaining"] for g in ("operator", "machine")), remaining)
+            self.assertEqual(bool(list(plan.risks())), min(remaining) < 3)
+            self.assertEqual(plan.check([])["status"], "HOLD")
+            with self.assertRaises(o.Refused):
+                plan.checked_addresses([])
+        self.assertEqual(self.c.validators, self.addresses[:4])
+        self.assertEqual(self.c.height, 0)
+
+    def test_cannot_mix_plans_or_signers(self):
+        data = self.plan()
+        plan = handoff.Plan(self.c, data)
+        signatures = [o.sign(plan.body, key) for key in self.keys]
+        self.assertEqual(plan.checked_addresses(signatures[:4]), self.addresses[:4])
+        self.assertFalse(plan.check(signatures[:4])["independent_ownership_verified"])
+        for packets in [signatures[:3], signatures[:3] + [signatures[1]], signatures[1:]]:
+            with self.assertRaises(o.Refused):
+                plan.checked_addresses(packets)
+        with self.assertRaises(o.Refused):
+            plan.ready(self.keys[-1])
+        for field in ("height", "council", "head", "network", "tasks", "lean"):
+            changed = self.plan()
+            changed["checkpoint"][field] = "different"
+            with self.assertRaises(o.Refused):
+                handoff.Plan(self.c, changed)
+        for change in ("reorder", "operator", "machine"):
+            changed = self.plan()
+            if change == "reorder":
+                changed["seats"].reverse()
+            else:
+                changed["seats"][0][change] = "another"
+            with self.assertRaises(o.Refused):
+                handoff.Plan(self.c, changed).check(signatures[:4])
+        data["seats"][0]["address"] = data["seats"][1]["address"]
+        with self.assertRaises(o.Refused):
+            handoff.Plan(self.c, data)
+        signatures[0]["body"] = dict(plan.body, plan="invalid")
+        with self.assertRaises(o.Refused):
+            plan.check(signatures[:4])
+
+
 class OpenNodes(OpenRules):
     """A real network under a flood, with paid questions and new validators taking over."""
     test_work_is_required_and_personal = test_a_crowded_list_prefers_more_work = test_payment_feeds_proof_rewards = None
@@ -570,10 +634,53 @@ class OpenNodes(OpenRules):
         status = n.fetch(url[0] + "/status")
         self.assertEqual((status["balances"][self.who["ann"]], status["balances"][self.who["bob"]], status["commons"]), (9500, 450, 50))
 
-        # Use an accepted example to prepare a new submission. Only the LLM answer is a fixture.
-        book = Commons(d / "7", url[0], self.who["ann"], d / "receipt")
+        # A common checkpoint before handoff, including a pending bonus.
+        plan_file = d / "plan.json"
+        run("handoff-plan", d / "0", plan_file)
+        plan = o.load(plan_file)
+        for seat, k in zip(plan["seats"], ("v0", "w0", "w1", "w2")):
+            seat.update(address=self.who[k], operator=k, machine="machine-" + k)
+        n.write(plan_file, plan)
+        for i in (0, 4, 5, 6):
+            end = time.time() + 30
+            while n.fetch(url[i] + "/status")["head"] != plan["checkpoint"]["head"]:
+                self.assertLess(time.time(), end)
+                time.sleep(.2)
+            run("ready", d / str(i), plan_file, self.keys / names[i], d / f"ready-{i}")
+        ready = [arg for i in (0, 4, 5, 6) for arg in ("--ready", d / f"ready-{i}")]
+        report = json.loads(run("handoff-check", d / "0", plan_file, *ready))
+        self.assertEqual(report["status"], "PREFLIGHT_OK")
+        for k in ("v0", "v1", "v2"):
+            run("approve", d / "7", url[0], self.keys / k, d / f"yes-{k}", "--plan", plan_file, *ready)
+        confirmed = run("council", d / "7", url[0], self.keys / "ann", *(d / f"yes-v{i}" for i in range(3)),
+                        "--plan", plan_file, *ready)
+        self.assertIn("confirmed proposed validators", confirmed)
+        for i in (4, 5, 6):
+            end = time.time() + 30
+            while n.fetch(url[i] + "/status")["council"] == 0:
+                self.assertLess(time.time(), end)
+                time.sleep(.2)
+        for k in names[:4]:   # even v0, which still has a seat
+            running[k].kill()
+            running.pop(k).wait()
+        server.shutdown()
+        book = Commons(d / "7", url[4], self.who["ann"], d / "receipt")
+        self.assertEqual(book.chain.balances, status["balances"])
         self.assertEqual(book.report()["receipt"]["status"], "confirmed")
         self.assertEqual(book.report()["research_pending"], 50)
+        with self.assertRaises(o.Refused):
+            handoff.Plan(book.chain, plan)  # old checkpoint cannot be reused
+
+        # Only the model's output is simulated. No old node or model provider is available.
+        replacement = omc_model.Provider(d / "7", url[5], self.keys / "other-model", "0.1", "new",
+                                         ask=lambda q: "new answer", max_calls=1)
+        other = replacement.server("127.0.0.1", 0)
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        new_url = f"http://127.0.0.1:{other.server_address[1]}"
+        self.assertEqual(omc_model.ask(d / "7", url[6], new_url, self.keys / "ann", "second", "0.1",
+                                       d / "second", seller=self.who["other-model"], model="new"), "new answer")
         with mock.patch.dict(os.environ, OMC_NOTES=str(d / "notes")), mock.patch.object(o, "ask_model") as model:
             with self.assertRaises(o.Refused):
                 book.solve("002", "003", 1)
@@ -582,19 +689,16 @@ class OpenNodes(OpenRules):
             (d / "next-proof").write_text(book.solve("002", "001", 1))
             self.assertIn("theorem total_reverse", model.call_args.args[0])
             self.assertIn("theorem total_double", model.call_args.args[0])
-        self.assertIn("balance 10.5", run("claim", d / "7", url[0], "002", d / "next-proof", self.keys / "bob"))
-        paid = Commons(d / "7", url[0], self.who["bob"]).report()
-        self.assertEqual((paid["research_pending"], paid["research_paid"], paid["verified_proofs"]), (0, 50, 2))
-        self.assertEqual(paid["participant"]["research_bonus"], 50)
-
-        new = [x for k in ("v0", "w0", "w1", "w2") for x in ("--validator", self.who[k])]
-        for k in ("v0", "v1", "v2"):
-            run("approve", d / "7", url[0], self.keys / k, d / f"yes-{k}", *new)
-        run("council", d / "7", url[0], self.keys / "ann", *(d / f"yes-{k}" for k in ("v0", "v1", "v2")))
-        for k in ("v1", "v2", "v3"):   # the old ones leave; the new ones carry on alone
-            running[k].kill()
-            running.pop(k).wait()
-        self.assertIn("sent", run("send", d / "7", url[0], self.who["bob"], "0.25", self.keys / "ann"))
+        self.assertNotIn(self.who["kim"], book.chain.balances)
+        self.assertIn("balance 10.06", run("claim", d / "7", url[4], "002", d / "next-proof", self.keys / "kim"))
+        after = Commons(d / "7", url[4], self.who["kim"], d / "second")
+        self.assertEqual(after.chain.balances[self.who["other-model"]], 90)
+        self.assertEqual(after.chain.balances[self.who["bob"]], 450)
+        paid = after.report()
+        self.assertEqual((paid["research_pending"], paid["research_paid"], paid["verified_proofs"]), (0, 60, 2))
+        self.assertEqual(paid["participant"]["research_bonus"], 60)
+        self.assertEqual(paid["receipt"]["research_added"], 10)
+        self.assertIn("sent", run("send", d / "7", url[4], self.who["bob"], "0.25", self.keys / "ann"))
         run("audit", d / "4")
 
 

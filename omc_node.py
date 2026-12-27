@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import omc_open as o
+import omc_handoff as handoff
 from omc_open import Refused, TooSlow, need, exact, digest
 
 ADDRESS = re.compile(r"omc1[0-9a-f]{96}")
@@ -717,10 +718,18 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=200, help="packets a second accepted from one computer")
     command("claim", "seal a proof, wait for the block, then reveal it", "folder", "node", "task", "proof", "key")
     command("send", "send coins", "folder", "node", "to", "amount", "key")
-    p = command("approve", "validator: sign a new list of validators; writes a file", "folder", "node", "key", "out")
-    p.add_argument("--validator", action="append", required=True)
-    p = command("council", "submit a new list of validators with enough approvals", "folder", "node", "key")
-    p.add_argument("approvals", nargs="+")
+    command("handoff-plan", "recheck local blocks and start a private handoff plan", "folder", "out")
+    command("ready", "candidate: check local state and sign readiness, not a vote", "folder", "plan", "key", "out")
+    check = command("handoff-check", "check proposed groups and readiness without voting", "folder", "plan")
+    approve = command("approve", "validator: sign a new list of validators; writes a file", "folder", "node", "key", "out")
+    selection = approve.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--validator", action="append", help="legacy direct approval without a handoff plan")
+    selection.add_argument("--plan", help="require a checked handoff plan")
+    council = command("council", "submit a new list of validators with enough approvals", "folder", "node", "key")
+    council.add_argument("approvals", nargs="+")
+    council.add_argument("--plan", help="require a checked handoff plan")
+    for step in (check, approve, council):
+        step.add_argument("--ready", action="append", default=[], help="one candidate's signed readiness file; repeat for all")
     command("audit", "re-check every signature, balance and proof from the first block", "folder")
     a = ap.parse_args(argv)
     try:
@@ -731,26 +740,51 @@ def main(argv=None):
             return print(Chain(a.folder).id)
         if a.do == "audit":
             return print(json.dumps(Chain(a.folder, lean=True).summary(), indent=1))
+        if a.do in ("handoff-plan", "ready", "handoff-check"):
+            chain = Chain(a.folder, lean=True)
+            need(chain.bits, "this network has no council")
+            if a.do == "handoff-plan":
+                handoff.write_new(a.out, handoff.draft(chain))
+                return print("wrote", a.out)
+            plan = handoff.Plan(chain, o.load(a.plan))
+            if a.do == "ready":
+                handoff.write_new(a.out, plan.ready(a.key))
+                return print("wrote", a.out)
+            report = plan.check([o.load(f) for f in a.ready])
+            print(json.dumps(report, indent=2))
+            if report["holds"]:
+                sys.exit(2)
+            return
         if a.do == "run":
             if a.key and not a.record:
                 g = Chain(a.folder)
                 a.record = Path.home() / f".local/state/omc-open/{g.id[:16]}-{o.address(o.public_key(a.key))[4:20]}.json"
             o.self_test()
             return Node(a.folder, a.key, a.host, a.port, a.peer, a.record, limit=a.limit).run()
-        chain, node, who = Chain(a.folder), a.node.rstrip("/"), o.address(o.public_key(a.key))   # the folder supplies the network identity
+        planned = bool(getattr(a, "plan", None))
+        need(planned or not getattr(a, "ready", None), "--ready requires --plan")
+        chain, node, who = Chain(a.folder, lean=planned), a.node.rstrip("/"), o.address(o.public_key(a.key))
         submit = lambda **body: fetch(node + "/gossip", dict(packets=[entry(chain, a.key, **body)]))
         until(chain, node, lambda: True, "synchronised")
+        if planned:
+            plan = handoff.Plan(chain, o.load(a.plan))
+            proposed = plan.checked_addresses([o.load(f) for f in a.ready])
         if a.do == "approve":
             need(who in chain.validators, "only a current validator can approve")
-            chain.fork().appoint(a.validator)
-            packet = o.sign(dict(kind="approve", chain=chain.id, council=chain.council + 1, validators=a.validator), a.key)
-            with open(a.out, "x", encoding="utf-8") as h:
-                h.write(json.dumps(packet, indent=1) + "\n")
+            validators = proposed if planned else a.validator
+            chain.fork().appoint(validators)
+            packet = o.sign(dict(kind="approve", chain=chain.id, council=chain.council + 1, validators=validators), a.key)
+            handoff.write_new(a.out, packet)
             return print("wrote", a.out)
         if a.do == "council":
             approvals, number = [o.load(x) for x in a.approvals], chain.council + 1
-            submit(kind="council", validators=approvals[0]["body"]["validators"], approvals=approvals)
-            return until(chain, node, lambda: chain.council >= number, "new validators")
+            validators = proposed if planned else approvals[0]["body"]["validators"]
+            packet = entry(chain, a.key, kind="council", validators=validators, approvals=approvals)
+            chain.fork().apply(packet, chain.height + 1, False)
+            fetch(node + "/gossip", dict(packets=[packet]))
+            until(chain, node, lambda: chain.council >= number, "council decision")
+            need(chain.council == number and chain.validators == validators, "current council differs from proposal")
+            return print("confirmed proposed validators")
         if a.do == "send":
             nonce = chain.nonces.get(who, 0) + 1
             submit(kind="transfer", to=a.to, amount=coins(a.amount, chain.unit), nonce=nonce)
