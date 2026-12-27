@@ -12,6 +12,7 @@ from pathlib import Path
 
 import omc_open as o
 import omc_handoff as handoff
+import omc_community as community
 from omc_open import Refused, TooSlow, need, exact, digest
 
 ADDRESS = re.compile(r"omc1[0-9a-f]{96}")
@@ -78,7 +79,10 @@ class Chain:
         self.folder, self.lean = Path(folder), lean
         g = self.genesis = o.load(self.folder / "genesis.json")
         first_rules = isinstance(g, dict) and "work_bits" not in g   # networks a to d
-        exact(g, "coin founder network nonce supply_cap validators" + ("" if first_rules else " commons_percent unit work_bits"), "genesis")
+        extended = isinstance(g, dict) and g.get("rules") == community.RULES
+        exact(g, "coin founder network nonce supply_cap validators" + ("" if first_rules else " commons_percent unit work_bits")
+              + (" rules" if extended else ""), "genesis")
+        self.board = community.Community() if extended else None
         self.unit, self.bits, self.commons_percent = (1, 0, 0) if first_rules else (g["unit"], g["work_bits"], g["commons_percent"])
         need(all(type(x) is int for x in (self.unit, self.bits, self.commons_percent)) and self.unit > 0 and 0 <= self.bits <= 64
              and 0 <= self.commons_percent < 100, "bad rules")
@@ -90,6 +94,8 @@ class Chain:
         need(f["address"] is None or ADDRESS.fullmatch(f["address"]), "bad founder address")
         self.council, self.commons, self.background, self.busy = 0, 0, None, {}
         self.appoint(g["validators"])
+        if self.board:
+            need(self.bits and self.commons_percent and f["mode"] == "none", "community requires work, fee sharing and no founder")
         self.id = digest("genesis", g)
         self.tasks = o.tasks() if tasks is None else tasks
         self.balances, self.nonces, self.solved, self.seals = {}, {}, {}, {}
@@ -109,6 +115,7 @@ class Chain:
     def appoint(self, v):
         need(isinstance(v, list) and 0 < len(v) <= 100 and all(isinstance(a, str) and ADDRESS.fullmatch(a) for a in v) and len(set(v)) == len(v),
              "bad validators")
+        need(not self.board or len(v) >= 4, "community requires at least four validators")
         self.validators, self.faults, self.quorum = v, (len(v) - 1) // 3, 2 * len(v) // 3 + 1
 
     def work(self, packet):
@@ -156,6 +163,9 @@ class Chain:
 
     def proof_shares(self, task, pool):
         """New solver credit, founder credit and recycled model fees, in ledger units."""
+        if self.board:
+            award = self.board.calls[task["id"]]
+            return award["mint"], 0, award["pool"]
         f = self.genesis["founder"]
         reward = task["reward"] * self.unit
         share = reward * f["percent"] // 100 if f["mode"] == "stream" else 0
@@ -166,16 +176,23 @@ class Chain:
         need(isinstance(b, dict) and b.get("chain") == self.id, "entry belongs to another network")
         kind, work = b.get("kind"), " work" if self.bits else ""
         self.work(packet)
-        if kind == "seal":
+        if self.board:
+            self.board.advance(height)
+        if self.board and kind in community.ACTIONS:
+            self.board.apply(self, who, b, height)
+        elif kind == "seal":
             exact(b, "chain kind seal" + work, "seal entry")
             need(isinstance(b["seal"], str) and re.fullmatch("[0-9a-f]{96}", b["seal"]) and (who, b["seal"]) not in self.seals, "bad or repeated seal")
             self.seals[who, b["seal"]] = height
         elif kind == "proof":
-            exact(b, "chain kind proof salt task task_digest" + work, "proof entry")
+            exact(b, "chain kind proof salt task task_digest" + work + (" serial" if self.board else ""), "proof entry")
             need(isinstance(b["task"], str) and isinstance(b["proof"], str) and isinstance(b["salt"], str), "proof entry must be text")
             t = self.tasks.get(b["task"])
             need(t and t["digest"] == b["task_digest"], "unknown or changed problem")
             need(b["task"] not in self.solved, "this problem is already solved")
+            if self.board:
+                need(type(b["serial"]) is int and b["serial"] == self.board.eligible(who, b["task"], height),
+                     "proof has stale consent")
             sealed = self.seals.get((who, seal_of(who, b["task"], b["proof"], b["salt"])))
             need(sealed is not None and sealed < height <= sealed + SEAL_BLOCKS, "seal this proof in an earlier block first")
             if lean:
@@ -187,17 +204,31 @@ class Chain:
             self.commons -= bonus
             self.balances[who] = self.balances.get(who, 0) + bonus
             self.solved[b["task"]] = who
+            if self.board:
+                self.board.calls[b["task"]]["status"] = "SOLVED"
         elif kind == "council" and self.bits:
-            exact(b, "approvals chain kind validators work", "council entry")
+            exact(b, "approvals chain kind validators work" + (" plan ready" if self.board else ""), "council entry")
             need(isinstance(b["approvals"], list) and len(b["approvals"]) <= len(self.validators), "bad approvals")
+            approval = dict(kind="approve", chain=self.id, council=self.council + 1, validators=b["validators"])
+            if self.board:
+                self.fork().appoint(b["validators"])
+                need(isinstance(b["plan"], str) and re.fullmatch("[0-9a-f]{96}", b["plan"]), "bad plan digest")
+                need(isinstance(b["ready"], list) and len(b["ready"]) == len(b["validators"]), "missing readiness")
+                transition = handoff.transition(self, b["validators"], b["plan"])
+                approval.update(transition)
+                ready = dict(kind="handoff-ready", **transition)
+                need(all(isinstance(p, dict) and p.get("body") == ready for p in b["ready"]), "stale readiness")
+                need({signer(p) for p in b["ready"]} == set(b["validators"]), "missing candidate signature")
             agreed = set()
             for p in b["approvals"]:
-                need(isinstance(p, dict) and p.get("body") == dict(kind="approve", chain=self.id, council=self.council + 1, validators=b["validators"]),
+                need(isinstance(p, dict) and p.get("body") == approval,
                      "approval is for something else")
                 agreed.add(signer(p))
             need(len(agreed & set(self.validators)) >= self.quorum, "not enough validators approved this change")
             self.appoint(b["validators"])   # they decide from the next block on
             self.council += 1
+            if self.board:
+                self.board.rotate()
         elif kind == "transfer" or kind == "payment" and self.bits:
             exact(b, "amount chain kind nonce to" + (" memo" if kind == "payment" else "") + work, "transfer entry")
             need(kind == "transfer" or isinstance(b["memo"], str) and re.fullmatch("[0-9a-f]{96}", b["memo"]), "bad memo")
@@ -211,10 +242,15 @@ class Chain:
             self.balances[b["to"]] = self.balances.get(b["to"], 0) + b["amount"] - common
         else:
             raise Refused("unknown entry kind")
+        if self.board:
+            self.board.fund(self)
+            need(sum(self.balances.values()) + self.commons == self.supply, "fund conservation failed")
 
     def fork(self):
         """Copy that can be changed; the Lean results are shared."""
         new = copy.copy(self)
+        if self.board:
+            new.board = copy.deepcopy(self.board)
         new.balances, new.nonces, new.solved, new.seals = dict(self.balances), dict(self.nonces), dict(self.solved), dict(self.seals)
         return new
 
@@ -337,7 +373,7 @@ class Core:
         b = packet["body"]
         need(isinstance(b, dict) and b.get("chain") == self.chain.id, "packet belongs to another network")
         kind = b.get("kind")
-        if kind in ("seal", "proof", "transfer", "payment", "council"):
+        if kind in ("seal", "proof", "transfer", "payment", "council") or (self.chain.board and kind in community.ACTIONS):
             name = digest("entry", packet)
             if name in self.pool or name in self.slow:
                 return False
@@ -345,7 +381,7 @@ class Core:
             if len(self.pool) >= MAX_POOL:   # when crowded, more work goes first
                 least = min(self.pool, key=lambda k: self.chain.work(self.pool[k][1]))
                 need(self.chain.work(self.pool[least][1]) < work, "waiting list is full")
-            self.chain.fork().apply(packet, self.chain.height + 2, False)
+            self.chain.fork().apply(packet, self.chain.height + (1 if self.chain.board else 2), False)
             if len(self.pool) >= MAX_POOL:
                 del self.pool[least]
             self.pool[name] = self.now, packet
@@ -405,7 +441,7 @@ class Core:
         self.behind = False
         for name, (_, e) in list(self.pool.items()):
             try:
-                self.chain.fork().apply(e, self.chain.height + 2, False)
+                self.chain.fork().apply(e, self.chain.height + (1 if self.chain.board else 2), False)
             except Refused:
                 del self.pool[name]
 
@@ -500,7 +536,7 @@ class Node:
     def __init__(self, folder, key, host, port, peers, record, pause=4.0, limit=200):
         self.inbox, self.peers = queue.Queue(2000), [p.rstrip("/") for p in peers]
         self.outboxes = {p: queue.Queue(500) for p in self.peers}
-        self.core = Core(Chain(folder), key, self.share, record, pause)
+        self.core = Core(Chain(folder, lean=True), key, self.share, record, pause)
         self.core.chain.background = self.lean_jobs = queue.Queue(MAX_POOL)
         self.status = self.core.chain.summary()
         self.guard, self.open, self.allowance, self.limit = threading.Lock(), {}, OrderedDict(), limit
@@ -699,6 +735,55 @@ def coins(text, unit):
     return int(value)
 
 
+def mirror(source, out, height, head, peers):
+    """Build a clean, independently checked node from a trusted genesis and a pinned head."""
+    import tempfile
+    out = Path(out)
+    need(not os.path.lexists(out), "choose a new node folder")
+    need(type(height) is int and 0 <= height <= 999999999 and re.fullmatch("[0-9a-f]{96}", head), "bad checkpoint")
+    with tempfile.TemporaryDirectory(dir=out.parent) as stage:
+        dest = Path(stage) / "node"
+        write(dest / "genesis.json", o.load(Path(source) / "genesis.json"))
+        c = Chain(dest, lean=True)
+        for number in range(1, height + 1):
+            path = Path(source) / "chain" / c.path(number).name
+            if path.exists():
+                c.accept(o.load(path))
+                continue
+            for peer in peers:
+                try:
+                    block = fetch(f"{peer.rstrip('/')}/block/{number}")
+                    c.accept(block, save=False)
+                except TooSlow:
+                    raise
+                except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    continue
+                write(c.path(number), block)
+                break
+            else:
+                raise Refused(f"no verified source for block {number}")
+        need(c.height == height and c.head == head, "checkpoint does not match")
+        need(not os.path.lexists(out), "node folder already exists")
+        dest.rename(out)
+        return handoff.checkpoint(c)
+
+
+def publish_action(chain, node, key, body):
+    packet = entry(chain, key, **body)
+    chain.fork().apply(packet, chain.height + 1, False)
+    fetch(node + "/gossip", dict(packets=[packet]))
+    found = []
+    def notice(block):
+        if packet in block["entries"]:
+            found.append(block["height"])
+    for _ in range(240):
+        follow(chain, node, notice)
+        if found:
+            return found[0]
+        time.sleep(.5)
+    raise Refused("confirmation unknown; recheck board before retrying")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="do", required=True)
@@ -712,6 +797,12 @@ def main(argv=None):
     p.add_argument("--network", required=True); p.add_argument("--coin", default="tMHC"); p.add_argument("--cap", type=int, default=1_000_000)
     p.add_argument("--validator", action="append", required=True); p.add_argument("--work", type=int, default=22, help="leading zero bits per entry")
     p.add_argument("--commons", type=int, default=10, help="percent of model payments added to proof rewards")
+    p.add_argument("--community", action="store_true", help="new community-v1 network with reviewed, fully funded tasks")
+    community.commands(command)
+    p = command("mirror", "copy only verified public blocks to a new node folder", "folder", "out")
+    p.add_argument("--height", required=True, type=int)
+    p.add_argument("--head", required=True, help="block digest obtained independently")
+    p.add_argument("--peer", action="append", default=[], help="additional source for missing blocks; repeatable")
     p = command("run", "run a node; a validator's --key votes, without it the node checks, stores and passes on", "folder")
     p.add_argument("--key"); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=9640)
     p.add_argument("--peer", action="append", default=[]); p.add_argument("--record", help="file that prevents double votes after a restart")
@@ -735,9 +826,36 @@ def main(argv=None):
     try:
         if a.do == "init":
             need(not (Path(a.folder) / "genesis.json").exists(), "that network already exists")
-            write(Path(a.folder) / "genesis.json", dict(network=a.network, coin=a.coin, supply_cap=a.cap * 1000, unit=1000, nonce=secrets.token_hex(32),
-                  validators=a.validator, founder=dict(address=None, percent=0, mode="none"), work_bits=a.work, commons_percent=a.commons))
+            genesis = dict(network=a.network, coin=a.coin, supply_cap=a.cap * 1000, unit=1000, nonce=secrets.token_hex(32),
+                           validators=a.validator, founder=dict(address=None, percent=0, mode="none"), work_bits=a.work, commons_percent=a.commons)
+            if a.community:
+                need(4 <= len(set(a.validator)) == len(a.validator) <= 100 and all(ADDRESS.fullmatch(v) for v in a.validator)
+                     and a.cap > 0 and 0 < a.commons < 100 and 0 < a.work <= 64, "invalid community genesis")
+                genesis["rules"] = community.RULES
+            write(Path(a.folder) / "genesis.json", genesis)
             return print(Chain(a.folder).id)
+        if a.do == "mirror":
+            return print(json.dumps(mirror(a.folder, a.out, a.height, a.head, a.peer), indent=2))
+        if a.do == "board" or a.do in community.ACTIONS:
+            chain = Chain(a.folder, lean=True)
+            need(chain.board, "requires a community-v1 network")
+            if a.node:
+                follow(chain, a.node.rstrip("/"))
+            if a.do == "board":
+                need(not a.address or ADDRESS.fullmatch(a.address), "bad address")
+                address = o.address(o.public_key(a.key)) if a.key else a.address
+                return print(json.dumps(community.view(chain, address), indent=2, ensure_ascii=False))
+            if getattr(a, "new_key", False):
+                call = chain.board.calls.get(a.task)
+                need(call and call["id"] == a.proposal and call["status"] == "OPEN", "check the funded proposal first")
+                need(3 <= a.blocks <= community.WINDOW and call["until"] >= chain.height + 3, "invalid participation deadline")
+                os.umask(0o077)
+                with Path(a.key).open("xb") as f:
+                    f.write(o.openssl("genpkey", "-algorithm", "ML-DSA-65"))
+            who = o.address(o.public_key(a.key))
+            action = community.build(chain, a, who, coins)
+            height = publish_action(chain, a.node.rstrip("/"), a.key, action)
+            return print(json.dumps(dict(confirmed=height, **community.view(chain, who)), indent=2, ensure_ascii=False))
         if a.do == "audit":
             return print(json.dumps(Chain(a.folder, lean=True).summary(), indent=1))
         if a.do in ("handoff-plan", "ready", "handoff-check"):
@@ -763,23 +881,30 @@ def main(argv=None):
             return Node(a.folder, a.key, a.host, a.port, a.peer, a.record, limit=a.limit).run()
         planned = bool(getattr(a, "plan", None))
         need(planned or not getattr(a, "ready", None), "--ready requires --plan")
-        chain, node, who = Chain(a.folder, lean=planned), a.node.rstrip("/"), o.address(o.public_key(a.key))
+        chain, node, who = Chain(a.folder, lean=planned or a.do == "claim"), a.node.rstrip("/"), o.address(o.public_key(a.key))
         submit = lambda **body: fetch(node + "/gossip", dict(packets=[entry(chain, a.key, **body)]))
         until(chain, node, lambda: True, "synchronised")
+        if chain.board and a.do in ("approve", "council"):
+            need(planned, "community validators must use --plan and --ready")
         if planned:
             plan = handoff.Plan(chain, o.load(a.plan))
-            proposed = plan.checked_addresses([o.load(f) for f in a.ready])
+            ready = [o.load(f) for f in a.ready]
+            proposed = plan.checked_addresses(ready)
         if a.do == "approve":
             need(who in chain.validators, "only a current validator can approve")
             validators = proposed if planned else a.validator
             chain.fork().appoint(validators)
-            packet = o.sign(dict(kind="approve", chain=chain.id, council=chain.council + 1, validators=validators), a.key)
+            approval = dict(kind="approve", chain=chain.id, council=chain.council + 1, validators=validators)
+            if chain.board:
+                approval.update(handoff.transition(chain, validators, plan.body["plan"]))
+            packet = o.sign(approval, a.key)
             handoff.write_new(a.out, packet)
             return print("wrote", a.out)
         if a.do == "council":
             approvals, number = [o.load(x) for x in a.approvals], chain.council + 1
             validators = proposed if planned else approvals[0]["body"]["validators"]
-            packet = entry(chain, a.key, kind="council", validators=validators, approvals=approvals)
+            extra = dict(plan=plan.body["plan"], ready=ready) if chain.board else {}
+            packet = entry(chain, a.key, kind="council", validators=validators, approvals=approvals, **extra)
             chain.fork().apply(packet, chain.height + 1, False)
             fetch(node + "/gossip", dict(packets=[packet]))
             until(chain, node, lambda: chain.council >= number, "council decision")
@@ -790,12 +915,17 @@ def main(argv=None):
             submit(kind="transfer", to=a.to, amount=coins(a.amount, chain.unit), nonce=nonce)
             return until(chain, node, lambda: chain.nonces.get(who, 0) >= nonce, "sent")
         need(a.task in chain.tasks and a.task not in chain.solved, "unknown or already solved problem")
+        consent = {}
+        if chain.board:
+            consent["serial"] = chain.board.eligible(who, a.task, chain.height + 2)
         t, proof, salt = chain.tasks[a.task], Path(a.proof).read_text(encoding="utf-8").rstrip(), secrets.token_hex(32)
         o.check_proof(t, proof, own=True)
         seal = seal_of(who, a.task, proof, salt)
         submit(kind="seal", seal=seal)
         until(chain, node, lambda: (who, seal) in chain.seals, "sealed")
-        submit(kind="proof", task=a.task, task_digest=t["digest"], proof=proof, salt=salt)
+        if chain.board:
+            need(chain.board.eligible(who, a.task, chain.height + 1) == consent["serial"], "consent changed")
+        submit(kind="proof", task=a.task, task_digest=t["digest"], proof=proof, salt=salt, **consent)
         until(chain, node, lambda: a.task in chain.solved, "decided")
         need(chain.solved[a.task] == who, "someone else solved it first")
         print("balance", chain.balances[who] / chain.unit)

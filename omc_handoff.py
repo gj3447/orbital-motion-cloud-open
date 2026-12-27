@@ -37,8 +37,14 @@ def dependency(seats, field, quorum):
                 can_finalize_alone=largest >= quorum, can_halt_alone=remaining < quorum)
 
 
+def transition(chain, validators, plan_id):
+    """No private group labels in the on-chain statement."""
+    return dict(chain=chain.id, council=chain.council + 1, plan=plan_id,
+                previous=chain.head, roster=o.digest("roster", validators))
+
+
 class Plan:
-    """Only the existing public validator addresses are sent in an actual council entry."""
+    """The device and operator labels stay off the public ledger."""
 
     def __init__(self, chain, plan):
         need(chain.lean and chain.bits, "use a fully rechecked P2P ledger")
@@ -59,6 +65,8 @@ class Plan:
         self.quorum = proposal.quorum
         self.groups = {field: dependency(seats, field, self.quorum) for field in ("operator", "machine")}
         self.body = dict(kind="handoff-ready", chain=chain.id, plan=o.digest("handoff-plan", plan))
+        if chain.board:
+            self.body.update(transition(chain, self.addresses, self.body["plan"]))
         self.checkpoint = plan["checkpoint"]
 
     def risks(self):

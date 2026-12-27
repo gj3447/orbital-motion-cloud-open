@@ -5,6 +5,8 @@
 *`open-1` is the current test network: no founder share, no premine, blocks signed by 3 of 4 validators, all signatures ML-DSA-65.
 One operator still holds all four validator keys, so it is not decentralised yet. [We are looking for validators.](../VALIDATORS.md)*
 
+[공동 연구망 실습](../COMMUNITY.md)은 사본 복원, 안건 심사, 참여 철회, 발행 종료 후 지급을 다룹니다. 새 망에만 적용되며 아래의 `open-1` 결제·보너스 규칙은 유지됩니다.
+
 ## 블록이 만들어지는 방법
 
 - **합의:** [Tendermint](https://arxiv.org/abs/1807.04938) 방식입니다. 검사자 4명 중 3명이 서명해야 블록이 확정되고, 1명이 꺼지거나 거짓말해도 계속됩니다.
@@ -99,4 +101,3 @@ python3 omc_commons.py report my-net --node http://127.0.0.1:9641 --address "$se
 | `b-stream-50` | 발행될 때마다 50% | 5 | 5 | 50% |
 | `c-stream-20` | 발행될 때마다 20% | 8 | 2 | 20% |
 | **`d-no-founder` (선택)** | 없음 | 10 | 0 | 0% |
-

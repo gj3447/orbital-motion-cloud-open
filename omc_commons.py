@@ -96,6 +96,8 @@ class Commons:
                       coin=c.genesis["coin"], unit=c.unit, commons_percent=c.commons_percent,
                       validators=len(c.validators), quorum=c.quorum, verified_proofs=len(self.proofs),
                       remaining_tasks=len(c.tasks)-len(c.solved), **self.total)
+        if c.board:
+            result.update(rules=c.genesis["rules"], **c.board.totals(c))
         if self.address:
             result["participant"] = dict(self.mine, balance=c.balances.get(self.address, 0))
         if self.target:
@@ -124,14 +126,40 @@ class Commons:
             source = f"{row['context']}\n{row['statement']} := by\n{row['proof']}"
             rows.append(f'<details><summary><b>#{escape(row["task"])}</b> '
                         f'<span>{escape(task["title"])}</span> <em>블록 {row["height"]}</em></summary>'
-                        f'<p>기본 보상 {amount(row["base"])} · 이용료 보너스 {amount(row["research_bonus"])} '
+                        f'<p>신규 발행 {amount(row["base"])} · 이용료 지급 {amount(row["research_bonus"])} '
                         f'{escape(c.genesis["coin"])}</p><pre>{escape(source)}</pre></details>')
+        agenda = ""
+        if c.board:
+            budget = c.board.totals(c)
+            status = dict(REVIEW="심사 중", REJECTED="반려", WAITING_FUNDS="재원 대기", OPEN="참여 가능",
+                          SOLVED="지급 완료", EXPIRED="마감")
+            lines = ['<section id="agenda"><div class="line"><h2>연구 제안과 보상</h2>'
+                     f'<span class="caption">community-v1　/　{escape(c.genesis["coin"])}</span></div>',
+                     f'<p>발행량 {amount(c.supply)} / 상한 {amount(c.genesis["supply_cap"])} · '
+                     f'신규 발행 예약 {amount(budget["mint_reserved"])} · '
+                     f'적립금 예약 {amount(budget["pool_reserved"])} · '
+                     f'미예약 적립금 {amount(budget["pool_available"])}</p>']
+            if not c.board.calls:
+                lines.append("<p>아직 제안된 문제가 없습니다.</p>")
+            for name, call in c.board.calls.items():
+                lines.append(f'<details><summary><b>#{escape(name)}</b><span>{escape(c.tasks[name]["title"])}</span>'
+                             f'<em>{status[call["status"]]} · {amount(call["reward"])}</em></summary>'
+                             f'<p>제안 사유　{escape(call["note"])}</p>')
+                if call["appeal"]:
+                    lines.append(f'<p>재심 사유　{escape(call["appeal"]["note"])}</p>')
+                for vote in call["votes"].values():
+                    label = "찬성" if vote["approve"] else "반대"
+                    lines.append(f'<p>{label}　{escape(vote["note"])}</p>')
+                if call["status"] in ("OPEN", "SOLVED"):
+                    lines.append(f'<p>신규 발행 {amount(call["mint"])} · 이용료 {amount(call["pool"])}</p>')
+                lines.append(f'<p>제안 ID　<code>{escape(call["id"])}</code></p></details>')
+            agenda = "".join(lines) + "</section>"
         template = Template(Path(__file__).with_name("commons.html").read_text(encoding="utf-8"))
         html = template.substitute(
             network=escape(c.genesis["network"]), coin=escape(c.genesis["coin"]), height=c.height,
             head=c.head, quorum=c.quorum, validators=len(c.validators), percent=c.commons_percent,
             proofs=len(rows), payments=self.total["payments"], lean=o.LEAN_VERSION,
-            rows="".join(rows) or "<p>이 높이까지 채택된 증명이 없습니다.</p>",
+            rows="".join(rows) or "<p>이 높이까지 채택된 증명이 없습니다.</p>", agenda=agenda,
             **{k: amount(v) for k, v in self.total.items() if k != "payments"})
         with Path(path).open("x", encoding="utf-8") as f:
             f.write(html)
