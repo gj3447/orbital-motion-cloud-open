@@ -29,12 +29,17 @@ its coin has no monetary value and is not for sale.*
 
 ## 참여하기
 
-준비물: Python 3.10 이상, OpenSSL 3.5 이상, [elan](https://github.com/leanprover/elan)으로 설치한 Lean 4.34.1.
+Linux에서는 아래 두 줄이 준비를 끝냅니다. [`setup.sh`](setup.sh)는 `sudo` 없이 OpenSSL과 설정을 이 폴더의 `.omc/`에, Lean을 `~/.elan`에 넣습니다.
+Docker가 필요하면 이미 있는 것을 쓰고, 없으면 멈춘 이유를 알려 줍니다. 빈 Ubuntu 24.04 환경에서 32초 걸렸습니다(2026-12-27, 빠른 컴퓨터 한 대).
 
 ```sh
-elan toolchain install leanprover/lean4:v4.34.1
-export OMC_LEAN="$(elan which lean --toolchain leanprover/lean4:v4.34.1 2>/dev/null || echo ~/.elan/toolchains/leanprover--lean4---v4.34.1/bin/lean)"
+git clone https://github.com/gj3447/orbital-motion-cloud-open && cd orbital-motion-cloud-open
+./setup.sh && . .omc/env.sh                 # 새 터미널을 열 때마다 . .omc/env.sh
+```
 
+직접 준비하려면 Python 3.10 이상, OpenSSL 3.5 이상(`OMC_OPENSSL`), Lean 4.34.1(`OMC_LEAN`), `bwrap` 또는 Docker(`OMC_SANDBOX=docker`)가 있으면 됩니다.
+
+```sh
 python3 omc_open.py key my-key.pem          # 비밀 키. 잃어버리면 코인을 되찾을 수 없고, 절대 올리지 마세요
 python3 omc_open.py tasks                   # 문제와 보상 보기
 python3 omc_open.py show 002
