@@ -315,12 +315,12 @@ def checked(task, proof):
     note(task, proof, None)
 
 
-def solve(task, attempts):
+def solve(task, attempts, example=""):
     last = "".join(f"Someone else tried this and it failed, do not repeat it:\n```lean\n{a['proof'][:600]}\n```\n{a['error'][:300]}\n"
                    for _, a in tried(task)[-3:])
     for n in range(1, attempts + 1):
         proof = proof_text(ask_model(
-            f"Prove this in core Lean {LEAN_VERSION}, without Mathlib.\n```lean\n{task['context']}\n{task['statement']} := by\n```\n{last}"
+            f"Prove this in core Lean {LEAN_VERSION}, without Mathlib.\n{example}```lean\n{task['context']}\n{task['statement']} := by\n```\n{last}"
             "Return only the tactic block, in one lean code block."))
         try:
             checked(task, proof)

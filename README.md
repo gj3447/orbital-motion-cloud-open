@@ -1,16 +1,31 @@
 # 입체운행구름 오픈 · Orbital Motion Cloud Open
 
-**인공지능을 발전시키는 힘이 몇몇 회사에만 모이지 않도록, 누구나 자기 컴퓨터로 참여하는 공개 연구망입니다.**
+**당신의 컴퓨터로 증명 하나를 보태고, AI에 질문할 때 다음 사람의 연구를 지원하세요.**
 
-수학자와 과학자는 오래전부터 결과를 모두에게 공개하고 서로의 증명을 검사해 왔습니다. 이 프로젝트는 그 방식을 AI 시대로 옮깁니다.
-문제를 풀어 증명을 내면 컴퓨터가 검사하고, 통과한 증명은 인류 모두의 공개 자료가 되며, 푼 사람은 코인을 받습니다.
+내일 어느 AI 회사가 연구용 모델을 닫는다면 오늘 우리가 풀어낸 문제로 내일도 연구를 이어갈 수 있을까요?
+입체운행구름은 사람들이 각자 컴퓨터를 보태고, 더 좋은 AI를 만드는 방법을 함께 개발하고, 그 성과를 누구나 가져가 이어 쓸 수 있게 만드는 P2P 공유 클라우드입니다.
 
-**창립자 몫은 0%입니다. 만든 사람도 똑같이 기여해야만 코인을 받습니다.**
-코인으로 AI 모델에 질문하면 **이용료의 10%가 공개 증명을 푼 사람의 보상에 더해집니다.** 이 비율은 약속이 아니라 장부 규칙입니다.
+우리는 이 공동 자산을 **오픈소스 AGI 가속기**라고 부릅니다. 첫 재료는 수학 문제, 검증된 풀이, 실패에서 배운 기록과 검증 코드입니다.
+OpenAI나 Anthropic을 포함해 어느 한 회사가 모델 접근과 연구 방향을 좌우하더라도, 참여자가 다른 모델로 바꾸고 공개 자료에서 다시 출발할 수 있어야 합니다.
 
-*An open research network anyone can join. Solve a Lean problem with your own computer and any AI model, and the proof becomes public.
-Accepted proofs earn coins on a post-quantum signed ledger that anyone can re-check from the first block. This is a test network:
-its coin has no monetary value and is not for sale.*
+### 질문 한 번이 어떻게 공개 연구를 돕나요?
+
+`open-1` 시험망에서 0.1 tMHC를 내고 질문하면 **0.09는 모델 제공자에게, 0.01은 공개 증명 보상금으로** 갑니다.
+이후 증명이 채택되면 적립금에서 보너스가 지급됩니다. 내 질문을 공개할 필요는 없습니다.
+서로의 증명을 검토하고 다음 사람이 그 위에서 시작하도록 돕는 과학자의 전통에, AI를 쓰는 사람도 참여할 수 있습니다.
+
+| 참여 방법 | 내가 하는 일 | 다음 사람에게 남는 것 |
+|---|---|---|
+| [계산을 보태기](#참여하기) | 내 장비에서 문제를 풀고 검증받아 시험 코인을 받습니다 | 다시 검사할 수 있는 증명과 풀이 예시 |
+| [모델을 제공하기](networks/README.md#코인으로-ai-모델-쓰기) | 직접 제공할 권리가 있는 모델의 요금, 호출 수와 제공 시간을 정합니다 | 한 공급자에 의존하지 않고 선택할 수 있는 모델 |
+| [모델을 이용하기](networks/README.md#코인으로-ai-모델-쓰기) | 서명한 가격을 비교하고, 원한 모델·제공자와 한도를 지정합니다 | 결제 때마다 공개 증명 보상이 적립됩니다 |
+| [공개 지식을 이어 쓰기](#commons) | 장부를 검산하고 풀이를 내려받거나 다음 문제의 예시로 씁니다 | 누구나 재사용할 수 있는 연구 자료와 도구 |
+
+**창립자 몫 0%.** 코인이 많아도 합의 투표권은 늘지 않습니다. 공개 자료를 검산하거나 가져가는 데는 코인도 계정도 필요 없습니다.
+장차 전 세계의 연산을 모아 가장 앞선 모델에 누구나 접근하고 함께 발전시키는 것이 목표입니다. 현재는 참여자가 제공한 모델만 이용할 수 있습니다.
+
+*Contribute compute, keep the knowledge open. In the open-1 test network, 10% of model fees goes toward public proof rewards, rounded up to the smallest unit.
+The test coin has no monetary value. Anyone can independently verify and reuse accepted proofs. Model availability and capability are not guaranteed.*
 
 ## 지금 상태
 
@@ -24,8 +39,10 @@ its coin has no monetary value and is not for sale.*
 | [P2P 시험망](networks/README.md): 검사자 4명의 합의로 블록 확정, 대량 제출 방지 | 항상 켜져 있는 공개 노드 |
 | 누구나 첫 블록부터 서명, 잔액, 증명을 다시 검사 | 모인 증명으로 공개 모델 학습하기 |
 
-검사자는 가짜 증명을 통과시키거나 남의 코인을 옮길 수 없습니다. 그러면 여러분의 `audit`가 실패합니다.
-다만 제출물을 늦게 넣거나 빼놓을 수 있고, 장부를 과거 시점부터 다시 쓸 수도 있습니다. 그래서 여러 검사자가 합의하는 [P2P 시험망](networks/README.md)을 따로 만들었습니다. **[검사자를 찾고 있습니다.](VALIDATORS.md)**
+장부 규칙을 어긴 보상이나 송금은 각 참여자가 `audit`로 다시 검사해 거부할 수 있습니다.
+다만 제출물을 늦게 넣거나 빼놓을 수 있고, 장부를 과거 시점부터 다시 쓸 수도 있습니다. 그래서 여러 검사자가 합의하는 [P2P 시험망](networks/README.md)을 따로 만들었습니다. 현재 `open-1`의 검사자 키 4개는 한 운영자가 갖고 있습니다. 독립 운영으로 가려면 **[외부 검사자 세 분](VALIDATORS.md)**이 필요합니다.
+
+[ML-DSA는 NIST FIPS 204에 표준화된 전자서명](https://csrc.nist.gov/pubs/fips/204/final)입니다. 양자내성 서명만으로 통신이 암호화되거나 전체 시스템의 안전성이 입증되지는 않습니다. tMHC 결제는 시험망 이용료이며 금전 기부나 투자 상품으로 취급하지 않습니다.
 
 ## 참여하기
 
@@ -74,8 +91,39 @@ python3 omc_open.py send 받는주소 5 my-key.pem claims/send-1.json   # 송금
 python3 omc_open.py audit                                           # 전체 장부를 직접 재검사 (Linux와 bwrap 또는 Docker 필요)
 ```
 
+<a id="commons"></a>
+## 모델 없이도 검산하고, 다음 풀이로 가져가기
+
+설치 후 로컬 공개 장부의 합의 서명과 잔액, 문제 판본, Lean 증명을 처음부터 다시 검사합니다. 개인 키와 모델이 필요 없습니다.
+
+```sh
+python3 omc_commons.py report networks/open-1
+python3 omc_commons.py report networks/open-1 --export .omc/proofs.jsonl --html .omc/commons.html
+```
+
+브라우저로 `.omc/commons.html`을 열면 요금 분배와 공개 증명을 오프라인에서 볼 수 있습니다. HTML과 JSONL은 새 파일에만 씁니다.
+저장소에 담긴 6번 블록까지는 증명 1건과 결제 3건이 있습니다. JSON 보고서의 `unit=1000`이므로 아래 수치를 1,000으로 나누면 tMHC입니다.
+
+| 총 이용료 | 제공자 수입 | 연구 적립 총액 | 증명자에게 지급 | 지급 대기 |
+|---:|---:|---:|---:|---:|
+| `fees` 300 | `providers` 270 | `research_added` 30 | `research_paid` 0 | `research_pending` 30 |
+
+기본 발행 보상 `proof_base`는 별도입니다. 적립은 새 발행이 아니며 개별 질문과 특정 증명 사이의 인과를 주장하지 않습니다.
+`--export`는 새 파일에만 씁니다. 한 줄에 문제·문맥·정답·Lean 판본·블록 지문·공개 주소·보상액이 들어갑니다.
+질문, 답변, 개인 영수증과 검증되지 않은 실패 기록은 넣지 않습니다. [실패 공유](attempts/README.md)는 본인이 따로 선택합니다.
+
+```sh
+# 001번을 검사한 뒤 예시로 읽고, 설정한 모델에 002번 풀이를 한 번 요청합니다.
+OMC_MODEL=qwen3 python3 omc_commons.py solve networks/open-1 002 .omc/proof-002.txt --example 001 --attempts 1
+```
+
+이 명령은 기기에 설정한 모델을 사용합니다. 외부 모델 주소라면 공개 문제와 예시가 그곳에 전달되고 해당 서비스 요금이 발생할 수 있습니다.
+생성한 증명도 다시 검사합니다. 통과하면 로컬 파일에만 쓰며, 실제 망에 내기 전에는 [최신 블록과 제출 절차](networks/README.md)를 확인하세요.
+과거 예시가 새 문제에 도움이 되는 정도는 아직 모릅니다. 이 명령으로 모델의 가중치를 바꾸지는 않습니다.
+
 ## 규칙
 
+- 기여량은 시험망에서 먼저 채택된 문제별 보상과 모델 제공에 대해 확정된 결제로 셉니다. 현재 연습 문제의 기본 보상은 10·20·30 tMHC입니다. GPU 가동 시간이나 신고한 전력량에 비례해 지급하지 않습니다. 중복 시도와 실패에는 발행 보상이 없습니다.
 - 증명은 원래 문제에 끼워 Lean이 새로 검사합니다. 허용 공리는 `propext`, `Classical.choice`, `Quot.sound`뿐입니다.
 - 코인은 증명이 통과할 때만 생깁니다. `test-1`의 상한은 1,000,000 tMHC이고 운영자에게 미리 나눠 준 몫은 없습니다.
 - **창립자 몫은 0%입니다** (2026-12-25 결정). 운영자도 다른 사람과 똑같이 문제를 풀어야만 코인을 받습니다. 비교했던 후보들은 [networks/](networks/README.md)에 남겨 둡니다.

@@ -18,18 +18,24 @@ MAX_QUESTION = 16000
 
 
 class Provider:
-    def __init__(self, folder, node, key, price, model, ask=o.ask_model):
-        self.chain, self.node, self.key = n.Chain(folder), node.rstrip("/"), key
-        self.me, self.price, self.model, self.ask = o.address(o.public_key(key)), n.coins(price, self.chain.unit), model, ask
+    def __init__(self, folder, node, key, price, model, ask=o.ask_model, *, max_calls=None, minutes=None):
+        self.me, self.paid = o.address(o.public_key(key)), {}
+        self.chain = n.Chain(folder, on_block=lambda _, block: self.notice(block))
+        self.node, self.key = node.rstrip("/"), key
+        self.price, self.model, self.ask = n.coins(price, self.chain.unit), model, ask
         need(self.chain.bits, "this network has no payments")
-        self.lock, self.turn, self.paid, self.answers = threading.Lock(), threading.Lock(), {}, OrderedDict()
+        need(max_calls is None or max_calls > 0, "choose a positive call budget")
+        need(minutes is None or minutes > 0, "choose a positive time window")
+        self.remaining = max_calls
+        self.deadline = None if minutes is None else time.monotonic() + 60 * minutes
+        self.lock, self.turn, self.answers = threading.Lock(), threading.Lock(), OrderedDict()
         self.offer = o.sign(dict(kind="offer", chain=self.chain.id, model=model, price=self.price), key)
 
     def notice(self, block):
         for e in block["entries"]:
             b = e["body"]
             if b["kind"] == "payment" and b["to"] == self.me:
-                self.paid[b["memo"]] = b["amount"]
+                self.paid[digest("payment", e)] = b["amount"]
 
     def answer(self, request):
         exact(request, "payment question salt", "request")
@@ -38,25 +44,32 @@ class Provider:
         memo, b = digest("question", [q, salt]), payment["body"]
         need(b.get("kind") == "payment" and b.get("to") == self.me and b.get("memo") == memo, "payment is for something else")
         need(type(b.get("amount")) is int and b["amount"] >= self.price, "payment is below the price")
+        bill = digest("payment", payment)
         with self.lock:
             n.follow(self.chain, self.node, self.notice)
-            if memo not in self.paid:
+            if bill not in self.paid:
                 self.chain.fork().apply(payment, self.chain.height + 1, False)   # do not wait for a payment that cannot succeed
         with self.turn:   # the answer comes first: a model that fails costs the asker nothing
             if memo not in self.answers:
-                self.answers[memo] = o.sign(dict(kind="answer", chain=self.chain.id, memo=memo, model=self.model, answer=self.ask(q)), self.key)
+                need(self.deadline is None or time.monotonic() < self.deadline, "provider window ended")
+                if self.remaining is not None:
+                    need(self.remaining > 0, "provider call budget exhausted")
+                    self.remaining -= 1
+                answer = self.ask(q)
+                need(isinstance(answer, str) and answer.strip(), "model returned no answer")
+                self.answers[memo] = o.sign(dict(kind="answer", chain=self.chain.id, memo=memo, model=self.model, answer=answer), self.key)
                 if len(self.answers) > 1000:
                     self.answers.popitem(last=False)
             answer = self.answers[memo]
-        if memo not in self.paid:
+        if bill not in self.paid:
             n.fetch(self.node + "/gossip", dict(packets=[payment]))
         for _ in range(120):
             with self.lock:
                 n.follow(self.chain, self.node, self.notice)
-            if memo in self.paid:
+            if bill in self.paid:
                 break
             time.sleep(.5)
-        need(self.paid.get(memo, 0) >= self.price, "the payment did not reach a block in time; ask again with the same file")
+        need(self.paid.get(bill, 0) >= self.price, "the payment did not reach a block in time; ask again with the same file")
         return answer
 
     def server(self, host, port):
@@ -99,18 +112,51 @@ class Provider:
         return server
 
 
-def ask(folder, node, provider, key, question, most, receipt):
-    """Pay for one question. The receipt is written before paying, so a lost answer can be fetched again."""
-    chain, receipt, provider = n.Chain(folder), Path(receipt), provider.rstrip("/")
-    offer = n.fetch(provider + "/offer")
+def read_offer(chain, provider):
+    """Check a provider's signed terms, without sending a question or using a private key."""
+    need(chain.bits, "this network has no payments")
+    offer = n.fetch(provider.rstrip("/") + "/offer")
     who, b = o.signer(offer), offer["body"]
     exact(b, "chain kind model price", "offer")
-    need(b["kind"] == "offer" and b["chain"] == chain.id and type(b["price"]) is int, "offer is for another network")
+    need(b["kind"] == "offer" and b["chain"] == chain.id, "offer is for another network")
+    need(type(b["price"]) is int and 0 < b["price"] <= chain.genesis["supply_cap"], "bad price")
+    need(isinstance(b["model"], str) and b["model"].strip(), "missing model name")
+    share = chain.research_share(b["price"])
+    return dict(url=provider, seller=who, model=b["model"], price=b["price"],
+                research_share=share, provider_share=b["price"] - share)
+
+
+def offers(folder, providers):
+    chain = n.Chain(folder)
+    valid, refused = [], []
+    for url in dict.fromkeys(providers):
+        try:
+            valid.append(read_offer(chain, url))
+        except (Refused, OSError, ValueError, KeyError, TypeError) as why:
+            refused.append(dict(url=url, reason=str(why)[:300]))
+    return dict(network_id=chain.id, unit=chain.unit, coin=chain.genesis["coin"],
+                offers=sorted(valid, key=lambda row: row["price"]), refused=refused)
+
+
+def ask(folder, node, provider, key, question, most, receipt, *, seller=None, model=None):
+    """Pay for one question. The receipt is written before paying, so a lost answer can be fetched again."""
+    chain, receipt, provider = n.Chain(folder), Path(receipt), provider.rstrip("/")
+    b = read_offer(chain, provider)
+    who = b["seller"]
+    need(seller is None or seller == who, "different provider key")
+    need(model is None or model == b["model"], "different offered model")
     if receipt.exists():
         request = o.load(receipt)
-        need(request["payment"]["body"]["to"] == who, "this receipt belongs to another provider")
+        exact(request, "payment question salt", "receipt")
+        prior = request["payment"]["body"]
+        need(o.signer(request["payment"]) == o.address(o.public_key(key)), "this is not your receipt")
+        need(prior["kind"] == "payment" and prior["memo"] == digest("question", [request["question"], request["salt"]]),
+             "receipt does not match the question")
+        need(prior["to"] == who and prior["chain"] == chain.id, "receipt is for another provider or network")
+        need(question is None or question == request["question"], "use a new receipt for a different question")
+        need(prior["amount"] <= n.coins(most, chain.unit), "receipt is above your limit")
     else:
-        need(question, "write a question")
+        need(question and len(question) <= MAX_QUESTION, "write a question within the size limit")
         need(b["price"] <= n.coins(most, chain.unit), f"price {b['price'] / chain.unit} is above your limit")
         n.follow(chain, node.rstrip("/"))
         me, salt = o.address(o.public_key(key)), secrets.token_hex(32)
@@ -120,7 +166,10 @@ def ask(folder, node, provider, key, question, most, receipt):
         n.write(receipt, request)
     reply = n.fetch(provider + "/ask", request, timeout=400)
     a = reply["body"]
+    exact(a, "answer chain kind memo model", "answer")
     need(o.signer(reply) == who and a["memo"] == request["payment"]["body"]["memo"] and a["chain"] == chain.id, "answer is not from this provider")
+    need(a["kind"] == "answer" and a["model"] == b["model"], "signed model label differs from offer")
+    need(isinstance(a["answer"], str) and a["answer"].strip(), "empty response")
     return a["answer"]
 
 
@@ -130,15 +179,30 @@ def main(argv=None):
     p = sub.add_parser("serve", help="offer the model at OMC_MODEL_URL (OMC_MODEL, OMC_MODEL_KEY) for coins")
     p.add_argument("folder"); p.add_argument("node"); p.add_argument("key"); p.add_argument("--price", default="0.1")
     p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=9650)
+    p.add_argument("--max-calls", type=int, help="limit fresh inference calls this session, including failed calls")
+    p.add_argument("--minutes", type=int, help="stop starting new inferences after this many minutes")
+    p = sub.add_parser("offers", help="compare signed offers at known URLs without paying")
+    p.add_argument("folder"); p.add_argument("providers", nargs="+")
     p = sub.add_parser("ask", help="pay for one question; run again with the same receipt if the answer got lost")
     p.add_argument("folder"); p.add_argument("node"); p.add_argument("provider"); p.add_argument("key"); p.add_argument("receipt")
     p.add_argument("question", nargs="?"); p.add_argument("--most", default="0.1", help="highest price you accept")
+    p.add_argument("--seller", help="require this signing address before sending the question")
+    p.add_argument("--model", help="require this advertised model name (not proof of execution)")
     a = ap.parse_args(argv)
     try:
+        if a.do == "offers":
+            result = offers(a.folder, a.providers)
+            print(json.dumps(result, indent=2))
+            if not result["offers"]:
+                sys.exit(1)
+            return
         if a.do == "ask":
-            return print(ask(a.folder, a.node, a.provider, a.key, a.question, a.most, a.receipt))
+            return print(ask(a.folder, a.node, a.provider, a.key, a.question, a.most, a.receipt,
+                             seller=a.seller, model=a.model))
         import os
-        Provider(a.folder, a.node, a.key, a.price, os.environ.get("OMC_MODEL", "qwen3")).server(a.host, a.port).serve_forever()
+        provider = Provider(a.folder, a.node, a.key, a.price, os.environ.get("OMC_MODEL", "qwen3"),
+                            max_calls=a.max_calls, minutes=a.minutes)
+        provider.server(a.host, a.port).serve_forever()
     except KeyboardInterrupt:
         pass
     except n.urllib.error.HTTPError as why:

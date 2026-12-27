@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>입체운행구름 · 공개 연구 장부</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#102f32;background:#f7f7ef;font:1rem/1.75 "Noto Sans CJK KR","Malgun Gothic",sans-serif;word-break:keep-all;overflow-wrap:anywhere}
+main{max-width:1200px;padding:0 5%;margin:auto}
+header,.line,summary,nav{display:flex;align-items:center;gap:1rem}
+header{padding:1.3rem 0;border-bottom:1px solid #adc4bc;justify-content:space-between}
+a{color:#006458;text-underline-offset:5px;display:inline-block;padding:.35rem 0}
+a:focus-visible,summary:focus-visible{outline:3px solid #b94010;outline-offset:4px}
+.brand{font-size:1.15rem;font-weight:bold;letter-spacing:-.06em}
+.brand svg{vertical-align:middle;margin-right:9px}
+nav{gap:1.4rem;font-size:.92rem}
+.hero{display:grid;grid-template-columns:56% 44%;align-items:center;padding:3.8rem 0 3.2rem}
+.caption,em,b{font:600 .87rem/1.6 ui-monospace,monospace;color:#08655c;letter-spacing:.04em}
+h1,h2,p{margin:0}
+h1{font-size:clamp(2.3rem,4.45vw,3.65rem);line-height:1.22;letter-spacing:-.075em;margin:1rem 0 1.3rem}
+h1 span{color:#007463}
+p{color:#365351;max-width:44em}
+.hero p{max-width:31em;font-size:1.06rem}
+.art{width:100%;display:block}
+.action{margin-top:1.6rem;border-radius:5px;background:#075b52;color:white;padding:.67rem 1.2rem;font-weight:bold;text-decoration:none}
+section:not(.hero){padding:2.8rem 0;border-top:1px solid #adc4bc}
+.line{justify-content:space-between;flex-wrap:wrap}
+h2{font-size:1.65rem;letter-spacing:-.05em;line-height:1.38}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1rem;margin:1.8rem 0}
+.stat{border-left:3px solid #158473;padding-left:1.2rem}
+.stat:last-child{border-color:#c35526}
+.stat strong{display:block;font-size:clamp(1.8rem,3.2vw,2.65rem);line-height:1.55;font-variant-numeric:tabular-nums}
+aside{background:#e1eee7;padding:1.2rem 1.35rem;line-height:1.8;margin:1rem 0 0}
+aside strong{color:#00594c}
+section>p{margin:.75rem 0 1.4rem}
+details{border-bottom:1px solid #c4d2ca}
+summary{cursor:pointer;padding:1.1rem .25rem;list-style:none}
+summary:hover{background:#ebf2e9}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"+";font-size:1.45rem;color:#076657}
+details[open] summary:after{content:"−"}
+summary span{flex:1;font-weight:600}
+pre{white-space:pre-wrap;word-break:break-word;margin:1rem 0 1.5rem;padding:1rem 1.35rem;background:#0b3435;color:#f6f6ec;font: .9rem/1.7 ui-monospace,monospace}
+footer{font-size:.89rem;padding:1.6rem 0 3rem;border-top:1px solid #adc4bc;color:#405953}
+footer p{margin:.65rem 0}
+code{font-size:.85rem;word-break:break-all}
+@media(max-width:800px){
+ .stats{grid-template-columns:1fr 1fr}
+ .hero{grid-template-columns:1fr;padding:2rem 0}
+ .art{width:min(86%,350px);margin:1rem auto 0}
+ header,nav{gap:.75rem;flex-wrap:wrap}
+ summary{display:grid;grid-template-columns:auto 1fr auto;gap:.25rem .8rem}
+ summary span{grid-area:2/1/3/4}
+ .stat{padding-left:.75rem}
+}
+@media print{.art,nav,.action{display:none}.hero{display:block}section,details{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="brand"><svg aria-hidden="true" width="40" height="32" viewBox="-20 -16 40 32" fill="none" stroke="#006658" stroke-width="2.1">
+<ellipse rx="19" ry="8" transform="rotate(-34)"/><ellipse rx="19" ry="8" transform="rotate(34)"/><circle r="3" fill="#006658"/></svg>입체운행구름</div>
+<nav aria-label="문서"><a href="#ledger">연구 장부</a><a href="#proofs">공개 증명</a><a href="#join">참여하기</a></nav>
+</header>
+<section class="hero">
+<div><div class="caption">ORBITAL MOTION CLOUD　/　P2P</div>
+<h1>연산은 함께,<br><span>지식은 모두에게.</span></h1>
+<p>누구나 자기 컴퓨터로 더 나은 AI를 만드는 데 참여하고, 그 성과를 이어 쓸 수 있다면 어떨까요? 입체운행구름은 AI를 발전시키는 힘이 소수 기업에만 집중되지 않도록 오픈소스 AGI 가속기를 함께 만드는 공유 클라우드입니다.</p>
+<a class="action" href="#proofs">검증된 풀이 $proofs건 보기　↓</a></div>
+<svg class="art" role="img" aria-label="여러 참여자가 지구를 가로지르는 궤도로 연결된 모습" viewBox="0 0 460 360">
+<defs>
+ <pattern id="grid" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".85" fill="#779e8e"/></pattern>
+ <clipPath id="rim"><circle r="122"/></clipPath>
+</defs>
+<rect width="460" height="360" fill="url(#grid)" opacity=".45"/>
+<g transform="translate(231 180)" stroke="#006d5d" fill="none">
+ <g stroke-width="1.5"><ellipse rx="213" ry="78" transform="rotate(-30)"/><ellipse rx="196" ry="76" transform="rotate(24)"/></g>
+ <circle r="122" fill="#c0ead7" stroke-width="2"/>
+ <g transform="rotate(18)" stroke-width=".95" clip-path="url(#rim)">
+ <ellipse rx="38" ry="122"/><ellipse rx="74" ry="122"/><ellipse rx="102" ry="122"/><ellipse rx="117" ry="122"/>
+ <path d="M0 -122V122M-122 0H122"/>
+ <path d="M-122 -40Q0 -15 122 -40M-122 -79Q0 -40 122 -79M-109 -108Q0 -65 109 -108M-80 -128Q0 -89 80 -128
+ M-122 40Q0 15 122 40M-122 79Q0 40 122 79M-109 108Q0 65 109 108M-80 128Q0 89 80 128"/>
+ </g>
+ <path d="M-213 0A213 78 0 0 0 213 0" transform="rotate(-30)" stroke-width="2.6"/>
+ <path d="M-196 0A196 76 0 0 0 196 0" transform="rotate(24)" stroke-width="2.6"/>
+ <g fill="#e0632b" stroke="#f7f7ef" stroke-width="3"><circle cx="184" cy="-106" r="9"/><circle cx="-179" cy="-80" r="7"/><circle cx="-63" cy="116" r="8"/></g>
+ <g fill="#064f4a"><circle cx="179" cy="80" r="6"/><circle cx="-184" cy="106" r="5"/><circle cx="105" cy="-60" r="5"/></g>
+</g></svg>
+</section>
+<section id="ledger">
+<div class="line"><h2>모델 이용료는 어디로 가나요?</h2><span class="caption">$network 시험망　/　블록 $height 기준</span></div>
+<p>모델 이용료의 $percent%가 공개 증명 보상으로 쌓입니다. 아래는 장부에 확정된 결제 $payments건의 합계입니다. 금액 단위는 $coin이며 각 결제의 연구 몫은 최소 단위로 올립니다.</p>
+<div class="stats">
+<div class="stat">총 이용료<strong>$fees</strong></div>
+<div class="stat">모델 제공자 수입<strong>$providers</strong></div>
+<div class="stat">연구 적립 누계<strong>$research_added</strong></div>
+<div class="stat">지급 대기<strong>$research_pending</strong></div>
+</div>
+<aside>공동 적립금에서 공개 증명의 보너스로 <strong>$research_paid $coin</strong>을 지급했습니다. 별도로 발행한 기본 보상은 총 $proof_base $coin입니다.</aside>
+</section>
+<section id="proofs">
+<div class="line"><h2>다음 연구를 위한 공개 증명</h2><span class="caption">Lean $lean　/　$proofs건</span></div>
+<p>제목을 열어 원래 문제와 다시 검사한 풀이를 확인하세요. 이 자료는 참여 방식을 시험하는 연습 문제입니다.</p>
+$rows
+</section>
+<section id="join">
+<h2>어떻게 참여하나요?</h2>
+<p>내 컴퓨터로 문제를 풀어 검증받거나 모델을 제공해 시험 코인을 받습니다. 모델 이용자는 그 코인으로 질문하며 다음 참여자의 공개 연구를 지원합니다. 자료를 읽고 검산하는 데는 코인이 들지 않습니다.</p>
+<div class="line"><a href="https://github.com/gj3447/orbital-motion-cloud-open">참여 프로그램과 설치 안내 ↗</a><a href="https://github.com/gj3447/orbital-motion-cloud-open/blob/main/VALIDATORS.md">독립 검사자로 참여하기 ↗</a></div>
+</section>
+<footer>
+<strong>이 파일은 검산한 시점의 장부입니다. 실시간 네트워크 상태를 표시하지 않습니다.</strong>
+<p>검사자 키 $validators개 중 $quorum개의 서명으로 블록을 확정합니다. 키 개수로 독립 운영자 수를 알 수 없습니다. open-1은 현재 운영자 한 명이 관리합니다. ML-DSA-65 서명을 사용하며 외부 보안 감사를 받기 전입니다.</p>
+<p>시험 코인은 판매하지 않으며 금전 가치가 없습니다. 결제 기록만으로 답변을 받았는지, 어떤 모델이 답했는지는 확인할 수 없습니다. 누구나 프론티어 모델을 이용할 수 있게 하는 것은 장기 목표입니다.</p>
+최종 블록 지문　<code>$head</code>
+</footer>
+</main>
+</body>
+</html>

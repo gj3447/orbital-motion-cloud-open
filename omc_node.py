@@ -73,7 +73,7 @@ def seal_of(who, task, proof, salt):
 class Chain:
     """Ledger whose blocks carry signatures of more than two thirds of the validators."""
 
-    def __init__(self, folder, tasks=None, lean=False):
+    def __init__(self, folder, tasks=None, lean=False, on_block=None):
         self.folder, self.lean = Path(folder), lean
         g = self.genesis = o.load(self.folder / "genesis.json")
         first_rules = isinstance(g, dict) and "work_bits" not in g   # networks a to d
@@ -98,7 +98,10 @@ class Chain:
             self.mint(f["address"], g["supply_cap"] * f["percent"] // 100)
         n = 1
         while (path := self.path(n)).exists():
-            self.accept(o.load(path), save=False)
+            sealed = o.load(path)
+            self.accept(sealed, save=False)
+            if on_block:
+                on_block(self, sealed["block"])
             n += 1
         need(len(list(self.folder.glob("chain/[0-9]*.json"))) == self.height, "a block is missing")
 
@@ -146,6 +149,17 @@ class Chain:
                 self.checked[key] = str(why) or "refused"
         need(not self.checked[key], self.checked[key])
 
+    def research_share(self, amount):
+        """Model fees round the public share up to the smallest ledger unit."""
+        return -(-amount * self.commons_percent // 100)
+
+    def proof_shares(self, task, pool):
+        """New solver credit, founder credit and recycled model fees, in ledger units."""
+        f = self.genesis["founder"]
+        reward = task["reward"] * self.unit
+        share = reward * f["percent"] // 100 if f["mode"] == "stream" else 0
+        return reward - share, share, min(pool, reward)
+
     def apply(self, packet, height, lean):
         who, b = signer(packet), packet["body"]
         need(isinstance(b, dict) and b.get("chain") == self.id, "entry belongs to another network")
@@ -165,13 +179,10 @@ class Chain:
             need(sealed is not None and sealed < height <= sealed + SEAL_BLOCKS, "seal this proof in an earlier block first")
             if lean:
                 self.check(t, b["proof"])
-            f = self.genesis["founder"]
-            reward = t["reward"] * self.unit
-            share = reward * f["percent"] // 100 if f["mode"] == "stream" else 0
-            need(self.supply + reward <= self.genesis["supply_cap"], "supply cap reached")
-            self.mint(who, reward - share)
-            self.mint(f["address"], share)
-            bonus = min(self.commons, reward)   # model users' contribution goes to whoever adds public proofs
+            base, share, bonus = self.proof_shares(t, self.commons)
+            need(self.supply + base + share <= self.genesis["supply_cap"], "supply cap reached")
+            self.mint(who, base)
+            self.mint(self.genesis["founder"]["address"], share)
             self.commons -= bonus
             self.balances[who] = self.balances.get(who, 0) + bonus
             self.solved[b["task"]] = who
@@ -194,7 +205,7 @@ class Chain:
             need(type(b["nonce"]) is int and b["nonce"] == self.nonces.get(who, 0) + 1, "wrong nonce")
             self.nonces[who] = b["nonce"]
             self.balances[who] -= b["amount"]
-            common = -(-b["amount"] * self.commons_percent // 100) if kind == "payment" else 0
+            common = self.research_share(b["amount"]) if kind == "payment" else 0
             self.commons += common
             self.balances[b["to"]] = self.balances.get(b["to"], 0) + b["amount"] - common
         else:

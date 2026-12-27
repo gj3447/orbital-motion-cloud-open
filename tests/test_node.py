@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import omc_open as o
 import omc_model
+from omc_commons import Commons
 import omc_node as n
 
 TASK = dict(title="t", name="goal", context="", statement="theorem goal (a b : Nat) : a + b = b + a", reward=10)
@@ -359,6 +360,78 @@ class OpenRules(unittest.TestCase):
         self.assertEqual((self.c.balances[self.who["bob"]], self.c.commons), (14_000, 0))
         self.assertEqual(sum(self.c.balances.values()) + self.c.commons, self.c.supply)
 
+    def test_commons_in_block_order(self):
+        self.earn("ann")
+        bob = self.who["bob"]
+        proof = "  omega"
+        self.c.tasks = dict(TASKS, **{"2": TASKS["1"]})
+        self.put(self.entry("bob", kind="seal", seal=n.seal_of(bob, "2", proof, "s")))
+        pay = lambda nonce: self.entry("ann", kind="payment", amount=101, nonce=nonce,
+                                       to=bob, memo=o.digest("question", ["secret", str(nonce)]))
+        first, second = pay(1), pay(2)
+        self.put(first, self.entry("bob", kind="proof", task="2", task_digest=TASKS["1"]["digest"],
+                                  proof=proof, salt="s"), second)
+        with mock.patch.object(o, "tasks", return_value=self.c.tasks):
+            folder = self.c.folder
+            receipt = folder / "private"
+            n.write(receipt, dict(payment=first, question="secret", salt="1"))
+            book = Commons(folder, address=bob, receipt=receipt)
+            r = book.report()
+            self.assertEqual((r["fees"], r["providers"], r["research_added"]), (202, 180, 22))
+            self.assertEqual((r["research_paid"], r["research_pending"]), (11, 11))
+            self.assertEqual(r["receipt"]["research_added"], 11)
+            self.assertEqual(r["participant"]["balance"], 10000 + 11 + 180)
+            self.assertEqual(r["participant"]["proofs"], 1)
+            self.assertNotIn("secret", json.dumps(r))
+            book.export(folder / "archive")
+            rows = (folder / "archive").read_text().splitlines()
+            self.assertEqual([json.loads(x)["research_bonus"] for x in rows], [0, 11])
+            self.assertFalse(any(field in rows[0] for field in ("question", "payment", "memo", "salt")))
+            book.page(folder / "index.html")
+            page = (folder / "index.html").read_text()
+            self.assertEqual(page.count("<details>"), 2)
+            self.assertIn("0.011 t", page)
+            self.assertNotIn("secret", page)
+            with self.assertRaises(FileExistsError):
+                book.export(folder / "archive")
+            n.write(receipt, dict(payment=first, question="changed", salt="1"))
+            with self.assertRaises(o.Refused):
+                Commons(folder, receipt=receipt)
+            n.write(receipt, dict(payment=pay(3), question="secret", salt="3"))
+            self.assertEqual(Commons(folder, receipt=receipt).report()["receipt"]["status"], "not_in_checked_blocks")
+            provider = omc_model.Provider(folder, "unused", self.keys / "bob", "0.101", "test", ask=lambda q: "ok")
+            with mock.patch.object(n, "fetch", side_effect=urllib.error.HTTPError("url", 404, "", {}, None)):
+                self.assertEqual(provider.answer(dict(payment=first, question="secret", salt="1"))["body"]["answer"], "ok")
+
+    def test_signed_offers(self):
+        folder = self.c.folder
+        def offer(price, chain=self.c.id):
+            return o.sign(dict(kind="offer", chain=chain, price=price, model="test"), self.keys / "bob")
+        packets = {"a/offer": offer(201), "b/offer": offer(100), "c/offer": offer(1, "elsewhere"),
+                   "d/offer": offer(2), "e/offer": offer(0)}
+        packets["d/offer"]["body"]["price"] = 1
+        with mock.patch.object(n, "fetch", side_effect=packets.__getitem__):
+            quotes = omc_model.offers(folder, ["a", "b", "c", "d", "e"])
+            self.assertEqual([q["price"] for q in quotes["offers"]], [100, 201])
+            self.assertEqual(quotes["offers"][1]["research_share"], 21)
+            self.assertEqual(len(quotes["refused"]), 3)
+            for pin in (dict(seller=self.who["ann"]), dict(model="other")):
+                with self.assertRaises(o.Refused):
+                    omc_model.ask(folder, "node", "b", self.keys / "ann", "hi", "1", folder / "new", **pin)
+                self.assertFalse((folder / "new").exists())
+
+    def test_empty_report_escapes_ledger_labels(self):
+        folder = self.c.folder
+        n.write(folder / "genesis.json", dict(self.c.genesis, network="<script>alert(1)</script>"))
+        book = Commons(folder)
+        book.page(folder / "index.html")
+        page = (folder / "index.html").read_text()
+        self.assertNotIn("<script>", page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertIn("채택된 증명이 없습니다", page)
+        with self.assertRaises(FileExistsError):
+            book.page(folder / "index.html")
+
     def test_council(self):
         new = [self.who[k] for k in ("v0", "w0", "w1", "w2")]
         yes = lambda k, number=1, v=new: o.sign(dict(kind="approve", chain=self.c.id, council=number, validators=v), self.keys / k)
@@ -402,6 +475,7 @@ class OpenNodes(OpenRules):
     """A real network under a flood, with paid questions and new validators taking over."""
     test_work_is_required_and_personal = test_a_crowded_list_prefers_more_work = test_payment_feeds_proof_rewards = None
     test_council = test_waiting_for_lean_is_not_a_no = None
+    test_commons_in_block_order = test_signed_offers = test_empty_report_escapes_ledger_labels = None
 
     def test_everything_together(self):
         d = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -460,7 +534,8 @@ class OpenNodes(OpenRules):
         self.assertEqual(n.fetch(url[0] + "/status")["waiting"], 0)   # none of the junk was kept
 
         calls = []
-        provider = omc_model.Provider(d / "7", url[1], self.keys / "bob", "0.5", "test", ask=lambda q: calls.append(q) or "answer to " + q)
+        provider = omc_model.Provider(d / "7", url[1], self.keys / "bob", "0.5", "test",
+                                      ask=lambda q: calls.append(q) or "answer to " + q, max_calls=3, minutes=10)
         server = provider.server("127.0.0.1", 0)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -474,15 +549,43 @@ class OpenNodes(OpenRules):
         with self.assertRaises(urllib.error.HTTPError):
             omc_model.ask(d / "7", url[0], at, self.keys / "ann", "hi", "0.5", d / "receipt")
         self.assertEqual(n.fetch(url[0] + "/status")["balances"][self.who["ann"]], 10_000)   # no answer, no charge
+        provider.ask = lambda q: " "
+        with self.assertRaises(urllib.error.HTTPError):
+            omc_model.ask(d / "7", url[0], at, self.keys / "ann", "hi", "0.5", d / "receipt")
+        self.assertEqual(n.fetch(url[0] + "/status")["balances"][self.who["ann"]], 10_000)
         provider.ask = works
         for _ in range(2):   # the second time only fetches the answer again
             self.assertEqual(omc_model.ask(d / "7", url[0], at, self.keys / "ann", "hi", "0.5", d / "receipt"), "answer to hi")
         self.assertEqual(calls, ["hi"])
+        self.assertEqual(provider.remaining, 0)
+        with self.assertRaises(urllib.error.HTTPError):
+            omc_model.ask(d / "7", url[0], at, self.keys / "ann", "new", "0.5", d / "next")
+        provider.remaining, provider.deadline = 1, 0
+        with self.assertRaises(urllib.error.HTTPError):
+            omc_model.ask(d / "7", url[0], at, self.keys / "ann", "new", "0.5", d / "next")
+        self.assertEqual(provider.remaining, 1)
         cheat = o.load(d / "receipt")
         with self.assertRaises(urllib.error.HTTPError):
             n.fetch(at + "/ask", dict(cheat, question="another question"))
         status = n.fetch(url[0] + "/status")
         self.assertEqual((status["balances"][self.who["ann"]], status["balances"][self.who["bob"]], status["commons"]), (9500, 450, 50))
+
+        # Use an accepted example to prepare a new submission. Only the LLM answer is a fixture.
+        book = Commons(d / "7", url[0], self.who["ann"], d / "receipt")
+        self.assertEqual(book.report()["receipt"]["status"], "confirmed")
+        self.assertEqual(book.report()["research_pending"], 50)
+        with mock.patch.dict(os.environ, OMC_NOTES=str(d / "notes")), mock.patch.object(o, "ask_model") as model:
+            with self.assertRaises(o.Refused):
+                book.solve("002", "003", 1)
+            model.assert_not_called()
+            model.return_value = "induction xs with\n| nil => rfl\n| cons x xs ih => simp [double, total, ih]; omega"
+            (d / "next-proof").write_text(book.solve("002", "001", 1))
+            self.assertIn("theorem total_reverse", model.call_args.args[0])
+            self.assertIn("theorem total_double", model.call_args.args[0])
+        self.assertIn("balance 10.5", run("claim", d / "7", url[0], "002", d / "next-proof", self.keys / "bob"))
+        paid = Commons(d / "7", url[0], self.who["bob"]).report()
+        self.assertEqual((paid["research_pending"], paid["research_paid"], paid["verified_proofs"]), (0, 50, 2))
+        self.assertEqual(paid["participant"]["research_bonus"], 50)
 
         new = [x for k in ("v0", "w0", "w1", "w2") for x in ("--validator", self.who[k])]
         for k in ("v0", "v1", "v2"):
