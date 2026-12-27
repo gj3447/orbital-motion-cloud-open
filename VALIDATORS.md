@@ -8,7 +8,7 @@ the coin is a test coin with no monetary value.*
 ## 필요한 것
 
 - 늘 켜 둘 수 있는 Linux 컴퓨터(메모리 4GB 이상, 디스크 4GB 이상), Python 3.10 이상, `curl`, `git`
-  - 나머지는 `./setup.sh`가 준비합니다. OpenSSL이 3.5보다 낮으면 빌드하므로 컴파일러가 필요합니다(Ubuntu: `sudo apt install build-essential perl`).
+  - 나머지는 `./setup.sh`가 준비합니다. 장부 규칙과 OpenSSL을 빌드하므로 C 컴파일러가 필요합니다(Ubuntu: `sudo apt install build-essential perl`).
   - Ubuntu 24.04처럼 `bwrap`을 막는 컴퓨터에는 Docker가 있어야 합니다. 보안 설정을 낮추지 마세요. ARM 컴퓨터에서도 됩니다.
   - 격리나 Lean이 제대로 안 되면 노드가 켜지지 않고 이유를 보여 줍니다.
 - 다른 검사자가 접속할 수 있는 주소 하나. 인터넷에 직접 여는 것보다 WireGuard 같은 사설망으로 검사자끼리만 잇는 것을 권합니다.

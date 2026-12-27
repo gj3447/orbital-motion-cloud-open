@@ -23,7 +23,15 @@ elif have rustc; then
   echo "Rattle 컴파일러가 없어 같은 소스의 Rust 호환 빌드를 사용합니다 / portable Rust build"
   bash native/build.sh portable
 else
-  stop "RATTLE_HOME 또는 rustc가 필요합니다 / set RATTLE_HOME or install rustc"
+  have cc || stop "cc이(가) 필요합니다. Ubuntu/Debian: sudo apt install build-essential perl / cc is missing"
+  export RUSTUP_HOME=$here/rustup CARGO_HOME=$here/cargo
+  if [ ! -x "$CARGO_HOME/bin/rustc" ]; then
+    echo "      Rust를 이 폴더의 .omc/에 넣습니다 / installing Rust into .omc/"
+    curl -sSfL https://sh.rustup.rs -o "$here/rustup-init.sh"
+    RUSTUP_INIT_SKIP_PATH_CHECK=yes sh "$here/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain stable >"$here/rust-install.log" 2>&1 \
+      || stop "Rust 설치 실패. .omc/rust-install.log를 보세요 / Rust install failed, see the log"
+  fi
+  PATH=$CARGO_HOME/bin:$PATH bash native/build.sh portable
 fi
 
 echo "[1/3] OpenSSL (ML-DSA-65)"

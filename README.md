@@ -59,15 +59,15 @@ python3 omc_node.py audit .omc/demo
 
 ## 참여하기
 
-Linux에서 Rattle 컴파일러의 `build/rattle`과 `library`가 있는 폴더를 `RATTLE_HOME`으로 지정합니다. 이 환경 변수가 비어 있으면 설치된 `rustc`로 같은 소스를 빌드합니다. 둘 중 하나가 필요합니다. [`setup.sh`](setup.sh)는 `sudo` 없이 OpenSSL과 설정을 이 폴더의 `.omc/`에, Lean을 `~/.elan`에 넣습니다.
-Docker가 필요하면 이미 있는 것을 쓰고, 없으면 멈춘 이유를 알려 줍니다. 빈 Ubuntu 24.04 환경에서 32초 걸렸습니다(2026-12-27, 빠른 컴퓨터 한 대).
+Linux에서는 아래 두 줄이 준비를 끝냅니다. 장부 규칙을 빌드할 Rust가 없으면 이 폴더의 `.omc/`에 받습니다. Rattle 컴파일러가 있다면 `build/rattle`과 `library`가 있는 폴더를 `RATTLE_HOME`으로 지정하세요. C 컴파일러가 필요합니다(Ubuntu: `sudo apt install build-essential perl`). [`setup.sh`](setup.sh)는 `sudo` 없이 OpenSSL과 설정을 이 폴더의 `.omc/`에, Lean을 `~/.elan`에 넣습니다.
+Docker가 필요하면 이미 있는 것을 쓰고, 없으면 멈춘 이유를 알려 줍니다. 빈 Ubuntu 24.04 환경에서 54초 걸렸고 `.omc/`가 약 520MB를 썼습니다(2026-12-28, 빠른 컴퓨터 한 대).
 
 ```sh
 git clone https://github.com/gj3447/orbital-motion-cloud-open && cd orbital-motion-cloud-open
 ./setup.sh && . .omc/env.sh                 # 새 터미널을 열 때마다 . .omc/env.sh
 ```
 
-직접 준비하려면 Python 3.10 이상, OpenSSL 3.5 이상(`OMC_OPENSSL`), Lean 4.34.1(`OMC_LEAN`), `bwrap` 또는 Docker(`OMC_SANDBOX=docker`)가 있으면 됩니다.
+직접 준비하려면 Python 3.10 이상, OpenSSL 3.5 이상(`OMC_OPENSSL`), Lean 4.34.1(`OMC_LEAN`), `bwrap` 또는 Docker(`OMC_SANDBOX=docker`)를 갖추고 `rustc`로 `bash native/build.sh portable`을 한 번 실행합니다.
 
 ```sh
 python3 omc_open.py key my-key.pem          # 비밀 키. 잃어버리면 코인을 되찾을 수 없고, 절대 올리지 마세요
