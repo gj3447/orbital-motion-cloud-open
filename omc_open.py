@@ -250,14 +250,80 @@ def proof_text(answer):
     return textwrap.indent(textwrap.dedent(s).strip("\n"), "  ")
 
 
+# ---------- attempts: every check is kept, failures are shared so that nobody pays for the same dead end twice ----------
+
+ERROR_LIMIT, SHARE_LIMIT = 600, 50
+
+
+def notes_file():
+    return Path(os.environ.get("OMC_NOTES") or ROOT / ".omc/attempts.jsonl")
+
+
+def note(task, proof, error):
+    """Keep one check on this computer. Nothing leaves it until `share`."""
+    path = notes_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as h:
+        h.write(json.dumps(dict(task=task["id"], task_digest=task["digest"], proof=proof[:PROOF_LIMIT], error=error and error[:ERROR_LIMIT])) + "\n")
+
+
+def share(task, key, root=ROOT):
+    """Sign this computer's failed attempts at one problem into attempts/<task>/. Accepted proofs stay private until `claim`."""
+    path, seen, mine = notes_file(), {p["proof"] for _, p in tried(task, root)}, {}
+    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
+        n = json.loads(line)
+        if n["task_digest"] == task["digest"] and n["error"] and n["proof"] not in seen:
+            mine[n["proof"]] = dict(proof=n["proof"], error=n["error"])
+    need(mine, "no new failed attempt at this problem on this computer")
+    body = dict(kind="attempts", task=task["id"], task_digest=task["digest"], lean=LEAN_VERSION, attempts=list(mine.values())[-SHARE_LIMIT:])
+    packet = sign(body, key)
+    out = root / "attempts" / task["id"] / (digest("attempts", body)[:16] + ".json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "x", encoding="utf-8") as h:
+        h.write(json.dumps(packet, indent=1, ensure_ascii=False) + "\n")
+    return out, len(body["attempts"])
+
+
+def tried(task, root=ROOT):
+    """Signed failed attempts others shared for this problem: (signer, attempt). A broken file is skipped, not trusted."""
+    out = []
+    for path in sorted((root / "attempts" / task["id"]).glob("*.json")):
+        try:
+            packet = load(path)
+            who, b = signer(packet), packet["body"]
+            exact(b, "attempts kind lean task task_digest", path.name)
+            need(b["kind"] == "attempts" and b["task"] == task["id"] and b["task_digest"] == task["digest"], "attempts for another problem")
+            need(isinstance(b["attempts"], list) and 0 < len(b["attempts"]) <= SHARE_LIMIT, "bad attempt list")
+            for a in b["attempts"]:
+                exact(a, "error proof", "attempt")
+                need(isinstance(a["proof"], str) and len(a["proof"]) <= PROOF_LIMIT and isinstance(a["error"], str) and 0 < len(a["error"]) <= ERROR_LIMIT, "bad attempt")
+            out += [(who, a) for a in b["attempts"]]
+        except (Refused, ValueError, KeyError, TypeError) as why:
+            print(f"skipped {path}: {why}", file=sys.stderr)
+    return out
+
+
+def checked(task, proof):
+    """check_proof that also keeps the result. A busy computer says nothing about the proof, so it is not kept."""
+    try:
+        check_proof(task, proof, own=True)
+    except TooSlow:
+        raise
+    except Refused as why:
+        note(task, proof, str(why))
+        raise
+    note(task, proof, None)
+
+
 def solve(task, attempts):
-    last = ""
+    last = "".join(f"Someone else tried this and it failed, do not repeat it:\n```lean\n{a['proof'][:600]}\n```\n{a['error'][:300]}\n"
+                   for _, a in tried(task)[-3:])
     for n in range(1, attempts + 1):
         proof = proof_text(ask_model(
             f"Prove this in core Lean {LEAN_VERSION}, without Mathlib.\n```lean\n{task['context']}\n{task['statement']} := by\n```\n{last}"
             "Return only the tactic block, in one lean code block."))
         try:
-            check_proof(task, proof, own=True)
+            checked(task, proof)
             return proof
         except Refused as why:
             print(f"attempt {n}: {str(why).splitlines()[0][:120]}", file=sys.stderr)
@@ -276,6 +342,8 @@ def main(argv=None):
     command("tasks", "list problems and rewards")
     command("show", "print one problem", "task")
     command("check", "check your proof file with Lean", "task", "proof")
+    command("tried", "show failed attempts others shared for one problem", "task")
+    command("share", "sign your failed attempts at one problem into attempts/ for a pull request", "task", "key")
     command("solve", "let a model write the proof (OMC_MODEL_URL, OMC_MODEL, OMC_MODEL_KEY)", "task", "proof", "--attempts")
     command("claim", "sign a checked proof; writes a claim file to submit", "task", "proof", "key", "out")
     command("send", "sign a coin transfer; writes a file to submit", "to", "amount", "key", "out")
@@ -291,7 +359,7 @@ def main(argv=None):
             os.umask(0o077)
             openssl("genpkey", "-algorithm", "ML-DSA-65", "-out", a.file)
             return print(address(public_key(a.file)))
-        if a.do in ("tasks", "show", "check", "solve"):
+        if a.do in ("tasks", "show", "check", "solve", "tried", "share"):
             every = tasks()
             if a.do == "tasks":
                 done = Ledger().solved
@@ -302,8 +370,16 @@ def main(argv=None):
             t = every[a.task]
             if a.do == "show":
                 print(f"{t['context']}\n{t['statement']} := by")
+                if n := len(tried(t)):
+                    print(f"-- {n} failed attempts shared so far: python3 omc_open.py tried {t['id']}")
+            elif a.do == "tried":
+                for who, x in tried(t):
+                    print(f"== {who[:16]}… failed (Lean's verdict as reported by the signer)\n{x['proof']}\n-- {x['error'].splitlines()[0][:300]}\n")
+            elif a.do == "share":
+                out, count = share(t, a.key)
+                print(f"wrote {out} ({count} failed attempts). Send it as a pull request; it is public from then on.")
             elif a.do == "check":
-                check_proof(t, Path(a.proof).read_text(encoding="utf-8").rstrip(), own=True)
+                checked(t, Path(a.proof).read_text(encoding="utf-8").rstrip())
                 print("accepted")
             else:
                 need(not Path(a.proof).exists(), "that file already exists")

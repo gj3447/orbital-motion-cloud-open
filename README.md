@@ -53,6 +53,10 @@ OMC_MODEL=qwen3 python3 omc_open.py solve 002 proof.txt
 python3 omc_open.py claim 002 proof.txt my-key.pem claims/002-내이름.json
 ```
 
+`check`는 통과하든 거절되든 결과를 내 컴퓨터의 `.omc/attempts.jsonl`에 남깁니다. **실패도 쌓여야 다음 사람이 같은 길을 되풀이하지 않습니다.**
+`python3 omc_open.py share 002 my-key.pem`이 거절된 시도만 서명해 [`attempts/`](attempts/README.md)에 넣고, 풀 리퀘스트로 보내면 공개됩니다.
+`tried 002`가 남들의 실패를 보여 주고, `solve`는 그것을 먼저 읽습니다. 통과한 증명은 베껴질 수 있어 공유하지 않고 `claim`으로 냅니다.
+
 답이 비어 나오면 모델이 생각하다 한도에 걸린 것입니다. `OMC_MAX_TOKENS`(기본 8192)를 늘리세요.
 
 ### OpenClaw(옛 이름 Moltbot)로 참여하기
