@@ -16,6 +16,16 @@ have python3 && python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
 mkdir -p .omc
 here=$PWD/.omc
 
+echo "장부·합의·학습 규칙 / ledger, consensus and learning rules"
+if [ -n "${RATTLE_HOME:-}" ]; then
+  bash native/build.sh rattle
+elif have rustc; then
+  echo "Rattle 컴파일러가 없어 같은 소스의 Rust 호환 빌드를 사용합니다 / portable Rust build"
+  bash native/build.sh portable
+else
+  stop "RATTLE_HOME 또는 rustc가 필요합니다 / set RATTLE_HOME or install rustc"
+fi
+
 echo "[1/3] OpenSSL (ML-DSA-65)"
 signs() { have "$1" && "$1" genpkey -algorithm ML-DSA-65 -out /dev/null >/dev/null 2>&1; }
 if signs "${OMC_OPENSSL:-openssl}"; then ssl=$(command -v "${OMC_OPENSSL:-openssl}")

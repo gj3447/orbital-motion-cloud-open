@@ -59,7 +59,7 @@ python3 omc_node.py audit .omc/demo
 
 ## 참여하기
 
-Linux에서는 아래 두 줄이 준비를 끝냅니다. [`setup.sh`](setup.sh)는 `sudo` 없이 OpenSSL과 설정을 이 폴더의 `.omc/`에, Lean을 `~/.elan`에 넣습니다.
+Linux에서 Rattle 컴파일러의 `build/rattle`과 `library`가 있는 폴더를 `RATTLE_HOME`으로 지정합니다. 이 환경 변수가 비어 있으면 설치된 `rustc`로 같은 소스를 빌드합니다. 둘 중 하나가 필요합니다. [`setup.sh`](setup.sh)는 `sudo` 없이 OpenSSL과 설정을 이 폴더의 `.omc/`에, Lean을 `~/.elan`에 넣습니다.
 Docker가 필요하면 이미 있는 것을 쓰고, 없으면 멈춘 이유를 알려 줍니다. 빈 Ubuntu 24.04 환경에서 32초 걸렸습니다(2026-12-27, 빠른 컴퓨터 한 대).
 
 ```sh
@@ -133,6 +133,21 @@ OMC_MODEL=qwen3 python3 omc_commons.py solve networks/open-1 002 .omc/proof-002.
 이 명령은 기기에 설정한 모델을 사용합니다. 외부 모델 주소라면 공개 문제와 예시가 그곳에 전달되고 해당 서비스 요금이 발생할 수 있습니다.
 생성한 증명도 다시 검사합니다. 통과하면 로컬 파일에만 쓰며, 실제 망에 내기 전에는 [최신 블록과 제출 절차](networks/README.md)를 확인하세요.
 과거 예시가 새 문제에 도움이 되는 정도는 아직 모릅니다. 이 명령으로 모델의 가중치를 바꾸지는 않습니다.
+
+## Rattle 실행 파일
+
+장부가 읽는 규칙은 [native/src](native/src)에 있습니다. 실행 파일은 각자 만들고 장부에 싣지 않습니다. 검사자 키가 든 폴더를 바꾸기 전에 별도 폴더에서 기존 블록을 재생해 끝 지문과 잔액을 대조하세요.
+
+```sh
+bash native/build.sh rattle
+python3 -B -m unittest discover -s tests -p 'test_rattle_rules.py'
+python3 -B omc_node.py audit networks/open-1
+```
+
+- `learn.rt`는 토큰 번호로 빈도와 추천 순위, 뒤쪽 문제의 점수를 계산합니다. 파일 읽기와 유니코드 토큰 구분은 Python이 맡습니다.
+- `money.rt`는 이용료 올림, 기여 보상, 송금 잔액, 적립금 예약과 심사 결과를 계산합니다. 금액·발행 한도·순번은 부호 없는 64비트 정수 범위입니다. 범위를 벗어나면 거절합니다. 종전의 큰 정수 장부는 전환 전 확인이 필요합니다.
+- `ballot.rt`는 제안자 순번, 검사자별 한 표, 정족수, 블록 연결, 합의 단계와 시간 만료를 판정합니다. Python은 메시지를 받고 서명과 증명을 확인한 뒤 상태와 투표를 기록합니다. 서명은 OpenSSL, 증명은 Lean이 확인합니다.
+- 주 실행 파일은 Rattle 컴파일러로 만드는 `--unproved` 빌드입니다. 형식 증명이 없습니다. ARM 등에서는 `bash native/build.sh portable`로 같은 Rust 방언 소스를 Rust 컴파일러로 빌드할 수 있습니다. 빌드 방식은 `.omc/bin/compiler`에 기록합니다. 실행 도중에 컴파일러나 규칙을 자동으로 바꾸지 않습니다. 소스 변경 후 새 실행 파일을 빌드하고 프로세스를 새로 시작해야 합니다.
 
 ## 규칙
 

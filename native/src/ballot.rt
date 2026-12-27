@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+// Authenticated messages only. Addresses are replaced by validator indices.
+// The caller applies one action, journals any outgoing vote and asks again.
+fn threshold(n: u64) -> u64 { 2 * n / 3 + 1 }
+
+fn advance(x: &[u64]) -> Option<u64> {
+    if x.len() != 15 || x[0] == 0 || x[0] > 100 { return None; }
+    let q = threshold(x[0]);
+    let phase = x[1]; // 0 propose, 1 prevote, 2 precommit
+    let has_proposal = x[2] == 1;
+    let checked = x[3]; // 0 not checked yet, 1 invalid, 2 valid
+    if phase == 0 {
+        if has_proposal && (x[4] == 1 || checked != 0) {
+            let free = x[5] <= x[6]; // rounds shifted by one; zero means no lock/no proof
+            return Some(if (free || x[7] == 1) && checked == 2 { 1 } else { 2 });
+        }
+        if x[4] == 1 { return Some(2); }
+    }
+    if phase != 0 && has_proposal && x[8] >= q && x[9] == 1 && checked == 2 {
+        return Some(if phase == 1 { 3 } else { 4 });
+    }
+    if phase == 1 && (x[10] >= q || x[11] == 2) { return Some(5); }
+    // A timer can start together with a second action on the same tick.
+    let start_pre = if phase == 1 && x[11] == 0 && x[12] >= q { 8 } else { 0 };
+    if x[13] >= q {
+        if x[14] == 0 { return Some(start_pre + 16); }
+        if x[14] == 2 { return Some(6); }
+    }
+    Some(start_pre)
+}
+
+pub fn run(cmd: &str, x: &[u64]) -> Option<Vec<u64>> {
+    match cmd {
+        "quorum" if x.len() == 1 && x[0] > 0 && x[0] <= 100 =>
+            Some(vec![(x[0]-1)/3, threshold(x[0])]),
+        "leader" if x.len() == 3 && x[0] > 0 && x[0] <= 100 =>
+            Some(vec![(x[1] % x[0] + 1 + x[2] % x[0]) % x[0]]),
+        "majority" if x.len() >= 1 && x[0] > 0 && x[0] <= 100 => {
+            let mut seen = [false; 100];
+            let mut count = 0;
+            for &index in &x[1..] {
+                if index >= x[0] { return Some(vec![0]); }
+                if !seen[index as usize] {
+                    seen[index as usize] = true;
+                    count += 1;
+                }
+            }
+            Some(vec![(count >= threshold(x[0])) as u64])
+        }
+        "seal" if x.len() == 3 =>
+            Some(vec![(x[1] > x[0] && x[1] - x[0] <= x[2]) as u64]),
+        "block" if x.len() == 8 => {
+            // Caller verifies bytes, signatures and extracts exact network/parent matches.
+            let extends = x[0].checked_add(1) == Some(x[1]) && x[2] == 1 && x[3] == 1;
+            let valid_size = x[4] > 0 && x[4] <= x[5] && x[6] <= x[7];
+            Some(vec![extends as u64, valid_size as u64])
+        }
+        "advance" => Some(vec![advance(x)?]),
+        "rounds" if x.len() >= 3 && x[0] > 0 && x[0] <= 100 && (x.len()-3) % 4 == 0 => {
+            // Per round: id, proposal present and usable, matching commits, distinct senders.
+            let mut later = 0;
+            for row in x[3..].chunks(4) {
+                if row[1] == 1 && row[2] >= threshold(x[0]) {
+                    return Some(vec![1, row[0]]);
+                }
+                if row[0] + 1 > x[1] && row[3] > (x[0] - 1)/3 {
+                    later = later.max(row[0] + 1);
+                }
+            }
+            if x[2] == 0 { return Some(vec![0, 0]); }
+            if later != 0 { return Some(vec![2, later-1]); }
+            Some(vec![if x[1] == 0 { 3 } else { 4 }, 0])
+        }
+        _ => None,
+    }
+}

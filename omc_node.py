@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import omc_open as o
+import omc_rules as rules
 import omc_handoff as handoff
 import omc_community as community
 from omc_open import Refused, TooSlow, need, exact, digest
@@ -88,7 +89,7 @@ class Chain:
              and 0 <= self.commons_percent < 100, "bad rules")
         f = g["founder"]
         exact(f, "address mode percent", "founder share")
-        need(type(g["supply_cap"]) is int and g["supply_cap"] > 0, "bad supply cap")
+        need(type(g["supply_cap"]) is int and 0 < g["supply_cap"] < 2**64, "bad supply cap")
         need(type(f["percent"]) is int and 0 <= f["percent"] < 100 and f["mode"] in ("none", "genesis", "stream"), "bad founder share")
         need((f["mode"] == "none") == (f["percent"] == 0) == (f["address"] is None), "bad founder share")
         need(f["address"] is None or ADDRESS.fullmatch(f["address"]), "bad founder address")
@@ -102,7 +103,7 @@ class Chain:
         self.supply, self.height, self.head = 0, 0, self.id
         self.checked = {}
         if f["mode"] == "genesis":
-            self.mint(f["address"], g["supply_cap"] * f["percent"] // 100)
+            self.mint(f["address"], rules.run("genesis", g["supply_cap"], f["percent"])[0])
         n = 1
         while (path := self.path(n)).exists():
             sealed = o.load(path)
@@ -116,7 +117,8 @@ class Chain:
         need(isinstance(v, list) and 0 < len(v) <= 100 and all(isinstance(a, str) and ADDRESS.fullmatch(a) for a in v) and len(set(v)) == len(v),
              "bad validators")
         need(not self.board or len(v) >= 4, "community requires at least four validators")
-        self.validators, self.faults, self.quorum = v, (len(v) - 1) // 3, 2 * len(v) // 3 + 1
+        self.faults, self.quorum = rules.vote("quorum", len(v))
+        self.validators = v
 
     def work(self, packet):
         """Work done for this entry; refuses too little. Needs no signature check, so it is the cheap first test."""
@@ -132,10 +134,11 @@ class Chain:
         return self.folder / f"chain/{height:06d}.json"
 
     def mint(self, who, amount):
-        need(self.supply + amount <= self.genesis["supply_cap"], "supply cap reached")
-        self.supply += amount
+        result = rules.run("mint", self.supply, self.genesis["supply_cap"], amount, self.balances.get(who, 0))
+        need(result[0] == 1, "supply cap reached")
+        self.supply = result[1]
         if amount:
-            self.balances[who] = self.balances.get(who, 0) + amount
+            self.balances[who] = result[2]
 
     def check(self, task, proof):
         key = task["digest"], proof
@@ -159,7 +162,7 @@ class Chain:
 
     def research_share(self, amount):
         """Model fees round the public share up to the smallest ledger unit."""
-        return -(-amount * self.commons_percent // 100)
+        return rules.run("fee", amount, self.commons_percent)[0]
 
     def proof_shares(self, task, pool):
         """New solver credit, founder credit and recycled model fees, in ledger units."""
@@ -167,9 +170,7 @@ class Chain:
             award = self.board.calls[task["id"]]
             return award["mint"], 0, award["pool"]
         f = self.genesis["founder"]
-        reward = task["reward"] * self.unit
-        share = reward * f["percent"] // 100 if f["mode"] == "stream" else 0
-        return reward - share, share, min(pool, reward)
+        return rules.run("shares", task["reward"], self.unit, f["percent"] if f["mode"] == "stream" else 0, pool)
 
     def apply(self, packet, height, lean):
         who, b = signer(packet), packet["body"]
@@ -194,15 +195,17 @@ class Chain:
                 need(type(b["serial"]) is int and b["serial"] == self.board.eligible(who, b["task"], height),
                      "proof has stale consent")
             sealed = self.seals.get((who, seal_of(who, b["task"], b["proof"], b["salt"])))
-            need(sealed is not None and sealed < height <= sealed + SEAL_BLOCKS, "seal this proof in an earlier block first")
+            need(sealed is not None and rules.vote("seal", sealed, height, SEAL_BLOCKS)[0], "seal this proof in an earlier block first")
             if lean:
                 self.check(t, b["proof"])
             base, share, bonus = self.proof_shares(t, self.commons)
-            need(self.supply + base + share <= self.genesis["supply_cap"], "supply cap reached")
-            self.mint(who, base)
-            self.mint(self.genesis["founder"]["address"], share)
-            self.commons -= bonus
-            self.balances[who] = self.balances.get(who, 0) + bonus
+            founder = self.genesis["founder"]["address"]
+            result = rules.run("proof", self.supply, self.genesis["supply_cap"], self.balances.get(who, 0),
+                               self.balances.get(founder, 0), self.commons, base, share, bonus, int(who == founder))
+            need(result[0] == 1, "supply cap reached")
+            self.supply, self.balances[who], founder_balance, self.commons = result[1:]
+            if share and who != founder:
+                self.balances[founder] = founder_balance
             self.solved[b["task"]] = who
             if self.board:
                 self.board.calls[b["task"]]["status"] = "SOLVED"
@@ -224,7 +227,8 @@ class Chain:
                 need(isinstance(p, dict) and p.get("body") == approval,
                      "approval is for something else")
                 agreed.add(signer(p))
-            need(len(agreed & set(self.validators)) >= self.quorum, "not enough validators approved this change")
+            indices = [i for i, v in enumerate(self.validators) if v in agreed]
+            need(rules.vote("majority", len(self.validators), *indices)[0], "not enough validators approved this change")
             self.appoint(b["validators"])   # they decide from the next block on
             self.council += 1
             if self.board:
@@ -233,13 +237,11 @@ class Chain:
             exact(b, "amount chain kind nonce to" + (" memo" if kind == "payment" else "") + work, "transfer entry")
             need(kind == "transfer" or isinstance(b["memo"], str) and re.fullmatch("[0-9a-f]{96}", b["memo"]), "bad memo")
             need(isinstance(b["to"], str) and ADDRESS.fullmatch(b["to"]) and b["to"] != who, "bad recipient")
-            need(type(b["amount"]) is int and 0 < b["amount"] <= self.balances.get(who, 0), "not enough coins")
-            need(type(b["nonce"]) is int and b["nonce"] == self.nonces.get(who, 0) + 1, "wrong nonce")
+            to = b["to"]
+            self.balances[who], self.balances[to], self.commons = rules.payment(
+                self.balances.get(who, 0), self.balances.get(to, 0), self.commons, b["amount"],
+                self.nonces.get(who, 0), b["nonce"], self.commons_percent if kind == "payment" else 0, need)
             self.nonces[who] = b["nonce"]
-            self.balances[who] -= b["amount"]
-            common = self.research_share(b["amount"]) if kind == "payment" else 0
-            self.commons += common
-            self.balances[b["to"]] = self.balances.get(b["to"], 0) + b["amount"] - common
         else:
             raise Refused("unknown entry kind")
         if self.board:
@@ -258,10 +260,13 @@ class Chain:
     def after(self, block, lean=True):
         """State after this block, or Refused. Does not change this ledger."""
         exact(block, "chain entries height kind previous", "block")
-        need(block["kind"] == "block" and block["chain"] == self.id and block["height"] == self.height + 1 and block["previous"] == self.head,
-             "block does not extend this ledger")
-        need(isinstance(block["entries"], list) and 0 < len(block["entries"]) <= MAX_ENTRIES, "bad number of entries")
-        need(len(o.encode(block)) <= MAX_BYTES // 2, "block is too large")
+        need(type(block["height"]) is int and 0 <= block["height"] < 2**64, "invalid block height")
+        need(isinstance(block["entries"], list), "bad number of entries")
+        extends, fits = rules.vote("block", self.height, block["height"],
+            int(block["kind"] == "block" and block["chain"] == self.id), int(block["previous"] == self.head),
+            len(block["entries"]), MAX_ENTRIES, len(o.encode(block)), MAX_BYTES // 2)
+        need(extends, "block does not extend this ledger")
+        need(fits, "bad number of entries or block is too large")
         new = self.fork()
         for e in block["entries"]:
             new.apply(e, block["height"], lean)
@@ -271,15 +276,17 @@ class Chain:
     def majority(self, votes, kind, name, r=None):
         """Refuse unless enough validators signed this vote at the next height, all in one round."""
         need(isinstance(votes, list) and len(votes) <= len(self.validators), "bad votes")
-        voters, rounds = set(), set() if r is None else {r}
+        voters, rounds = [], set() if r is None else {r}
         for p in votes:
             who, b = signer(p), p["body"]
             exact(b, "block chain height kind round", "vote")
             need(who in self.validators and b["kind"] == kind and b["chain"] == self.id and b["block"] == name
                  and b["height"] == self.height + 1, "vote does not match this block")
-            voters.add(who)
+            need(type(b["round"]) is int and 0 <= b["round"] < 2**64, "invalid voting round")
+            voters.append(self.validators.index(who))
             rounds.add(b["round"])
-        need(len(voters) >= self.quorum and len(rounds) == 1, "not enough validators signed this block")
+        need(len(rounds) == 1 and rules.vote("majority", len(self.validators), *voters)[0],
+             "not enough validators signed this block")
 
     def accept(self, sealed, save=True):
         """Append a block that carries enough precommit signatures."""
@@ -329,7 +336,7 @@ class Core:
 
     def proposer(self, r):
         v = self.chain.validators
-        return v[(self.chain.height + 1 + r) % len(v)]
+        return v[rules.vote("leader", len(v), self.chain.height, r)[0]]
 
     def remember(self):
         if self.record:
@@ -460,63 +467,72 @@ class Core:
 
     def advance(self):
         """Apply the first rule that fires; False when none does."""
-        need_votes, r = self.chain.quorum, self.round
-        rounds = {n for _, n, _ in self.messages}
-        for n in rounds:   # decide
+        r = self.round
+        count = len(self.chain.validators)
+        evidence = []
+        for n in {number for _, number, _ in self.messages}:
             p = self.messages.get(("proposal", n, self.proposer(n)))
-            if p and self.tally("precommit", n).get(digest("block", p["body"]["block"]), 0) >= need_votes and self.ok(p["body"]["block"]):
-                name = digest("block", p["body"]["block"])
-                self.commit(dict(block=p["body"]["block"], commit=self.votes("precommit", n, name)))
-                return True
-        if not self.votes_now():
+            commits = 0
+            usable = False
+            if p:
+                candidate = p["body"]["block"]
+                commits = self.tally("precommit", n).get(digest("block", candidate), 0)
+                if commits >= self.chain.quorum:
+                    usable = self.ok(candidate) is True
+            senders = {who for _, number, who in self.messages if number == n}
+            evidence.extend((n, int(usable), commits, len(senders)))
+        mode, target = rules.vote("rounds", count, r + 1, int(self.votes_now()), *evidence)
+        if mode == 1:
+            block = self.messages["proposal", target, self.proposer(target)]["body"]["block"]
+            self.commit(dict(block=block, commit=self.votes("precommit", target, digest("block", block))))
+            return True
+        if mode == 0:
             return False
-        for n in sorted(rounds, reverse=True):   # others are already in a later round
-            if n > r and len({w for _, m_round, w in self.messages if m_round == n}) > self.chain.faults:
-                self.start(n)
-                return True
-        if r < 0:
-            if self.messages or self.build():
-                self.start(0)
-                return True
+        if mode == 2 or (mode == 3 and (self.messages or self.build())):
+            self.start(target)
+            return True
+        if mode == 3:
             return False
+
         p = self.messages.get(("proposal", r, self.proposer(r)))
         block = p and p["body"]["block"]
         name = block and digest("block", block)
         pre = self.tally("prevote", r)
-        if self.step == "propose":
-            late = self.now >= self.timer
-            if p and (late or self.ok(block) is not None):
-                vr = p["body"]["valid_round"]
-                free = self.locked[0] <= vr if vr >= 0 else self.locked[0] < 0
-                good = (free or self.locked[1] == block) and self.ok(block)
-                self.step, self.timer = "prevote", None
-                self.speak("prevote", block=name if good else None)
-                return True
-            if late:
-                self.step, self.timer = "prevote", None
-                self.speak("prevote", block=None)
-                return True
-        if self.step != "propose" and p and pre.get(name, 0) >= need_votes and self.valid[0] < r and self.ok(block):
+        checked = self.ok(block) if p else None
+
+        def timer(deadline):
+            return 0 if deadline is None else 2 if self.now >= deadline else 1
+
+        phase = ("propose", "prevote", "precommit").index(self.step)
+        action, = rules.vote("advance", count, phase, int(bool(p)), 0 if checked is None else 1 + int(checked),
+                             int(timer(self.timer) == 2), self.locked[0] + 1, p["body"]["valid_round"] + 1 if p else 0,
+                             int(self.locked[1] == block), pre.get(name, 0), int(self.valid[0] < r),
+                             pre.get(None, 0), timer(self.timer), sum(pre.values()),
+                             sum(self.tally("precommit", r).values()), timer(self.last_timer))
+        # Rattle selects a transition. Persist the vote before broadcasting it.
+        if action in (1, 2):
+            self.step, self.timer = "prevote", None
+            self.speak("prevote", block=name if action == 1 else None)
+            return True
+        if action in (3, 4):
             self.valid = [r, block, self.votes("prevote", r, name)]
-            if self.step == "prevote":
+            if action == 3:
                 self.locked, self.step, self.timer = [r, block], "precommit", None
                 self.speak("precommit", block=name)
             else:
                 self.remember()
             return True
-        if self.step == "prevote":
-            if pre.get(None, 0) >= need_votes or self.timer is not None and self.now >= self.timer:
-                self.step, self.timer = "precommit", None
-                self.speak("precommit", block=None)
-                return True
-            if self.timer is None and sum(pre.values()) >= need_votes:
-                self.timer = self.now + self.wait()
-        if sum(self.tally("precommit", r).values()) >= need_votes:
-            if self.last_timer is None:
-                self.last_timer = self.now + self.wait()
-            elif self.now >= self.last_timer:
-                self.start(r + 1)
-                return True
+        if action == 5:
+            self.step, self.timer = "precommit", None
+            self.speak("precommit", block=None)
+            return True
+        if action == 6:
+            self.start(r + 1)
+            return True
+        if action & 8:
+            self.timer = self.now + self.wait()
+        if action & 16:
+            self.last_timer = self.now + self.wait()
         return False
 
 
@@ -827,6 +843,7 @@ def main(argv=None):
     try:
         if a.do == "init":
             need(not (Path(a.folder) / "genesis.json").exists(), "that network already exists")
+            need(0 < a.cap * 1000 < 2**64, "invalid supply cap")
             genesis = dict(network=a.network, coin=a.coin, supply_cap=a.cap * 1000, unit=1000, nonce=secrets.token_hex(32),
                            validators=a.validator, founder=dict(address=None, percent=0, mode="none"), work_bits=a.work, commons_percent=a.commons)
             if a.community:

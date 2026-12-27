@@ -3,8 +3,10 @@
 
 Needs Python 3.10+, OpenSSL 3.5+ (ML-DSA-65 signatures) and Lean 4.34.1.
 """
-import argparse, base64, hashlib, json, os, re, shutil, subprocess, sys, tempfile, textwrap, urllib.request
+import argparse, base64, copy, hashlib, json, os, re, shutil, subprocess, sys, tempfile, textwrap, urllib.request
 from pathlib import Path
+
+import omc_rules as rules
 
 ROOT = Path(__file__).resolve().parent
 LEAN_VERSION = "4.34.1"
@@ -172,7 +174,7 @@ class Ledger:
         self.root, self.lean = root, lean
         self.genesis = load(root / "chain/genesis.json")
         exact(self.genesis, "checker coin network nonce supply_cap", "genesis")
-        need(type(self.genesis["supply_cap"]) is int and self.genesis["supply_cap"] > 0, "bad supply cap")
+        need(type(self.genesis["supply_cap"]) is int and 0 < self.genesis["supply_cap"] < 2**64, "bad supply cap")
         self.chain = digest("genesis", self.genesis)
         self.tasks, self.balances, self.nonces, self.solved = tasks(root), {}, {}, {}
         self.supply, self.height, self.head = 0, 0, self.chain
@@ -187,9 +189,13 @@ class Ledger:
         need(b["kind"] == "block" and b["chain"] == self.chain and b["height"] == self.height + 1 and b["previous"] == self.head,
              "block does not extend this ledger")
         need(isinstance(b["entries"], list) and b["entries"], "empty block")
+        # A late failure must not leave earlier transfers or rewards applied.
+        candidate = copy.copy(self)
+        candidate.balances, candidate.nonces, candidate.solved = self.balances.copy(), self.nonces.copy(), self.solved.copy()
         for entry in b["entries"]:
-            self.apply(entry)
-        self.height, self.head = b["height"], digest("block", b)
+            candidate.apply(entry)
+        candidate.height, candidate.head = b["height"], digest("block", b)
+        self.__dict__.update(candidate.__dict__)
 
     def apply(self, packet):
         who, b = signer(packet), packet["body"]
@@ -199,20 +205,20 @@ class Ledger:
             t = self.tasks.get(b["task"])
             need(t and t["digest"] == b["task_digest"], "unknown or changed problem")
             need(b["task"] not in self.solved, "this problem is already solved")
-            need(self.supply + t["reward"] <= self.genesis["supply_cap"], "supply cap reached")
+            grant = rules.run("mint", self.supply, self.genesis["supply_cap"], t["reward"], self.balances.get(who, 0))
+            need(grant[0] == 1, "supply cap reached")
             if self.lean:
                 check_proof(t, b["proof"])
             self.solved[b["task"]] = who
-            self.supply += t["reward"]
-            self.balances[who] = self.balances.get(who, 0) + t["reward"]
+            self.supply, self.balances[who] = grant[1:]
         elif b.get("kind") == "transfer":
             exact(b, "amount chain kind nonce to", "transfer entry")
             need(isinstance(b["to"], str) and re.fullmatch(r"omc1[0-9a-f]{96}", b["to"]) and b["to"] != who, "bad recipient")
-            need(type(b["amount"]) is int and 0 < b["amount"] <= self.balances.get(who, 0), "not enough coins")
-            need(type(b["nonce"]) is int and b["nonce"] == self.nonces.get(who, 0) + 1, "wrong nonce")
+            to = b["to"]
+            self.balances[who], self.balances[to], _ = rules.payment(
+                self.balances.get(who, 0), self.balances.get(to, 0), 0, b["amount"],
+                self.nonces.get(who, 0), b["nonce"], 0, need)
             self.nonces[who] = b["nonce"]
-            self.balances[who] -= b["amount"]
-            self.balances[b["to"]] = self.balances.get(b["to"], 0) + b["amount"]
         else:
             raise Refused("unknown entry kind")
 

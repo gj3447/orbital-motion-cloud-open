@@ -5,7 +5,7 @@ No model service, external dataset, or payment is required. Scores are for
 single-token suggestions on later proofs, not whole-problem success.
 """
 import argparse
-from collections import Counter, defaultdict
+import omc_rules as rules
 import json
 from pathlib import Path
 import re
@@ -26,43 +26,62 @@ def context(prefix, order):
 
 
 def fit(proofs):
-    counts = defaultdict(Counter)
-    for row in proofs:
-        words = tokens(row["proof"])
-        for i, word in enumerate(words):
-            for order in range(min(2, i) + 1):
-                counts[context(words[max(0, i-2):i], order)][word] += 1
-    need(counts, "no training tokens")
-    return {key: dict(sorted(hist.items(), key=lambda x: (-x[1], x[0]))) for key, hist in counts.items()}
+    # Integer rank is Unicode lexical order. Zero separates proofs and never names a token.
+    runs = [tokens(row["proof"]) for row in proofs]
+    vocab = [""] + sorted({word for words in runs for word in words})
+    need(len(vocab) > 1, "no training tokens")
+    ids = {word:i for i, word in enumerate(vocab)}
+    packed = rules.run("fit", *(ids[word] for run in runs for word in [*run, ""]))
+    counts = {}
+    for i in range(0, len(packed), 4):
+        a, b, token, freq = packed[i:i+4]
+        key = " ".join(vocab[n] for n in (a,b) if n)
+        counts.setdefault(key, {})[vocab[token]] = freq
+    return {key:dict(sorted(hist.items(), key=lambda pair: (-pair[1], pair[0])))
+            for key, hist in counts.items()}
+
+
+def pack(counts, extra):
+    vocab = [""] + sorted(set(extra) | {token for key, hist in counts.items()
+                                        for token in [*key.split(), *hist]})
+    ids = {word:i for i, word in enumerate(vocab)}
+    encoded = []
+    for key, hist in counts.items():
+        a, b = ([0, 0] + [ids[v] for v in key.split()])[-2:]
+        for token, freq in hist.items():
+            encoded.extend((a, b, ids[token], freq))
+    return vocab, ids, [len(encoded)//4, *encoded]
 
 
 def choose(counts, prefix, order):
-    for n in range(min(order, len(prefix)), -1, -1):
-        hist = counts.get(context(prefix, n))
-        if hist:
-            return min(hist, key=lambda word: (-hist[word], word))
-    raise Refused("no model counts")
+    need("" in counts and counts[""], "no model counts")
+    tail = prefix[-min(2, order):] if order else []
+    vocab, ids, model = pack(counts, tail)
+    a, b = ([0, 0] + [ids[v] for v in tail])[-2:]
+    token, = rules.run("pick", *model, a, b)
+    return vocab[token]
 
 
 def evaluate(counts, rows):
-    hits, total, scores = [0, 0, 0], 0, []
-    for row in rows:
-        words = tokens(row["proof"])
-        points = [sum(choose(counts, words[max(0, i-2):i], k) == token
-                      for i, token in enumerate(words)) for k in range(3)]
-        scores.append(dict(task=row["task"], tokens=len(words), hits=points))
-        hits = [a+b for a, b in zip(hits, points)]
-        total += len(words)
+    rows = list(rows)
+    runs = [tokens(row["proof"]) for row in rows]
+    total = sum(map(len, runs))
     need(total > 0, "no evaluation tokens")
-    return dict(tokens=total, most_common=hits[0], one_previous=hits[1], two_previous=hits[2],
-                by_task=scores, decision="RECOMMEND" if hits[2] > max(hits[:2]) else "HOLD")
+    _, ids, model = pack(counts, (word for row in runs for word in row))
+    result = rules.run("score", *model, *(ids[v] for run in runs for v in [*run, ""]))
+    need(len(result) == 3 * len(rows) + 4, "incomplete rule evaluation")
+    scores = [dict(task=row["task"], tokens=len(runs[i]), hits=list(result[i*3:i*3+3]))
+              for i,row in enumerate(rows)]
+    first, one, two, recommend = result[-4:]
+    return dict(tokens=total, most_common=first, one_previous=one, two_previous=two,
+                by_task=scores, decision="RECOMMEND" if recommend else "HOLD")
 
 
 def train(book):
     # Dict order is ledger order, including the order within each block.
     rows = list(book.proofs.values())
     need(len(rows) >= 3, "need at least three verified proofs")
-    split = 2 * len(rows) // 3
+    split, = rules.run("split", len(rows))
     training, held = rows[:split], rows[split:]
     counts = fit(training)
     summary = evaluate(counts, held)

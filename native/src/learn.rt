@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+use std::collections::BTreeMap;
+
+// Nonzero IDs are in lexicographic token order. Zero resets the proof context.
+type Counts = BTreeMap<(u64,u64), BTreeMap<u64,u64>>;
+
+fn fit(words: &[u64]) -> Vec<u64> {
+    let mut model = Counts::new();
+    let (mut a, mut b) = (0, 0);
+    for &word in words {
+        if word == 0 { a = 0; b = 0; continue; }
+        for (i, key) in [(0,0), (0,b), (a,b)].iter().enumerate() {
+            if (i == 1 && b == 0) || (i == 2 && a == 0) { break; }
+            let hist = model.entry(*key).or_insert_with(BTreeMap::new);
+            *hist.entry(word).or_insert(0) += 1;
+        }
+        a = b;
+        b = word;
+    }
+    let mut out = Vec::new();
+    for ((i,j), hist) in model {
+        for (k,n) in hist { out.extend_from_slice(&[i,j,k,n]); }
+    }
+    out
+}
+
+fn best(model: &Counts, a: u64, b: u64) -> Option<u64> {
+    for key in [(a,b), (0,b), (0,0)] {
+        if let Some(hist) = model.get(&key) {
+            let mut max = 0;
+            let mut pick = None;
+            for (&word,&n) in hist {
+                if n > max { max = n; pick = Some(word); }
+            }
+            if pick.is_some() { return pick; }
+        }
+    }
+    None
+}
+
+pub fn run(cmd: &str, x: &[u64]) -> Option<Vec<u64>> {
+    if cmd == "fit" { return Some(fit(x)); }
+    if cmd == "split" && x.len() == 1 && x[0] >= 3 { return Some(vec![x[0] / 3 * 2 + x[0] % 3 * 2 / 3]); }
+    if x.is_empty() || x[0] > ((x.len()-1) / 4) as u64 { return None; }
+    let end = 1 + x[0] as usize * 4;
+    let mut model = Counts::new();
+    for r in x[1..end].chunks(4) {
+        if r[2] == 0 || r[3] == 0 { return None; }
+        model.entry((r[0],r[1])).or_insert_with(BTreeMap::new).insert(r[2],r[3]);
+    }
+    if cmd == "pick" && x.len() == end+2 { return Some(vec![best(&model,x[end],x[end+1])?]); }
+    if cmd != "score" { return None; }
+    let (mut a, mut b) = (0,0);
+    let mut hits = [0u64;3];
+    let mut total = [0u64;3];
+    let mut out = Vec::new();
+    for &word in &x[end..] {
+        if word == 0 {
+            out.extend_from_slice(&hits);
+            hits = [0;3];
+            a = 0;
+            b = 0;
+            continue;
+        }
+        for (i, key) in [(0,0), (0,b), (a,b)].iter().enumerate() {
+            if word == best(&model, key.0,key.1)? { hits[i] += 1; total[i] += 1; }
+        }
+        a = b;
+        b = word;
+    }
+    out.extend_from_slice(&total);
+    out.push((total[2] > total[0] && total[2] > total[1]) as u64);
+    Some(out)
+}

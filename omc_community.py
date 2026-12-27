@@ -4,6 +4,7 @@ Only the locally reviewed task catalogue supplies Lean source. A proposal binds
 the exact task, public rationale, price, deadline and review round by digest.
 """
 import omc_open as o
+import omc_rules as rules
 from omc_open import need, exact, digest
 
 RULES = "community-v1"
@@ -46,9 +47,8 @@ class Community:
         active = [p for p in self.calls.values() if p["status"] == "OPEN"]
         held = sum(p["pool"] for p in active)
         issued = sum(p["mint"] for p in active)
-        free = c.commons - held
-        room = c.genesis["supply_cap"] - c.supply - issued
-        need(min(free, room) >= 0, "reward budget overcommitted")
+        need(held <= c.commons and c.supply + issued <= c.genesis["supply_cap"], "reward budget overcommitted")
+        free, room = rules.run("reserve", c.commons, held, c.genesis["supply_cap"], c.supply + issued)
         return dict(pool_reserved=held, pool_available=free, mint_reserved=issued, mint_available=room)
 
     def advance(self, height):
@@ -65,22 +65,24 @@ class Community:
     def fund(self, c):
         """Older approved calls have priority, but never block smaller affordable ones."""
         limits = self.totals(c)
-        waiting = (p for p in self.calls.values() if p["status"] == "WAITING_FUNDS")
-        for p in sorted(waiting, key=lambda item: item["order"]):
-            recycled = min(limits["pool_available"], p["reward"])
-            issued = p["reward"] - recycled
-            if issued <= limits["mint_available"]:
-                p.update(status="OPEN", mint=issued, pool=recycled)
-                limits["pool_available"] -= recycled
-                limits["mint_available"] -= issued
+        waiting = sorted((p for p in self.calls.values() if p["status"] == "WAITING_FUNDS"),
+                         key=lambda p: p["order"])
+        if not waiting:
+            return
+        awards = rules.run("reserve", limits["pool_available"], 0, limits["mint_available"], 0,
+                           *(p["reward"] for p in waiting))
+        for call, issued, pool in zip(waiting, awards[2::2], awards[3::2], strict=True):
+            if issued or pool:
+                call.update(status="OPEN", mint=issued, pool=pool)
 
     def current(self, who, height):
         m = self.members.get(who)
         if not m:
             return None
         p = self.calls[m["task"]]
-        return dict(m, active=(not m["left"] and height <= m["until"] and height <= p["until"]
-                               and m["proposal"] == p["id"] and p["status"] == "OPEN"))
+        active, = rules.vote("consent", int(m["left"]), height, m["until"], p["until"],
+                             int(m["proposal"] == p["id"]), int(p["status"] == "OPEN"))
+        return dict(m, active=bool(active))
 
     def eligible(self, who, task, height):
         m = self.current(who, height)
@@ -133,10 +135,11 @@ class Community:
             p["votes"][who] = dict(approve=b["approve"], note=b["note"])
             yes = sum(v["approve"] for v in p["votes"].values())
             eligible = len(set(c.validators) - {p["author"]})
-            if yes >= c.quorum:
+            outcome, = rules.vote("review", yes, eligible, len(p["votes"]), c.quorum)
+            if outcome == 1:
                 self.approved += 1
                 p.update(status="WAITING_FUNDS", order=self.approved)
-            elif yes + eligible - len(p["votes"]) < c.quorum:
+            elif outcome == 2:
                 p["status"] = "REJECTED"
         elif kind == "join":
             exact(b, "chain kind task proposal serial until work", "join")
