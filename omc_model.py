@@ -6,6 +6,8 @@ to the rewards for public proofs. The provider reads your question, and nobody c
 came from the promised model, so pay little per question and send nothing secret.
 """
 import argparse, json, re, secrets, sys, threading, time
+import os
+import tempfile
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +17,28 @@ import omc_open as o
 from omc_open import Refused, need, exact, digest
 
 MAX_QUESTION = 16000
+MAX_REQUEST_BYTES = 200_000
+
+
+def save_receipt(path, request):
+    """Publish the complete request once, before any bill can be submitted."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        saved = Path(folder) / "request"
+        with saved.open("xb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(o.encode(request) + b"\n")
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(saved, path)
+        except FileExistsError:
+            raise Refused("receipt already created; check it before retrying") from None
+        parent = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
 
 
 class Provider:
@@ -57,7 +81,9 @@ class Provider:
                     self.remaining -= 1
                 answer = self.ask(q)
                 need(isinstance(answer, str) and answer.strip(), "model returned no answer")
-                self.answers[memo] = o.sign(dict(kind="answer", chain=self.chain.id, memo=memo, model=self.model, answer=answer), self.key)
+                reply = o.sign(dict(kind="answer", chain=self.chain.id, memo=memo, model=self.model, answer=answer), self.key)
+                need(len(o.encode(reply)) <= n.MAX_BYTES, "signed answer too large to deliver")
+                self.answers[memo] = reply
                 if len(self.answers) > 1000:
                     self.answers.popitem(last=False)
             answer = self.answers[memo]
@@ -91,7 +117,7 @@ class Provider:
 
             def do_POST(self):
                 size = self.headers.get("Content-Length", "")
-                if self.path != "/ask" or not size.isdigit() or int(size) > 200_000:
+                if self.path != "/ask" or not size.isdigit() or int(size) > MAX_REQUEST_BYTES:
                     return self.reply(400, dict(error="bad request"))
                 if not room.acquire(blocking=False):
                     return self.reply(503, dict(error="busy, ask again with the same file"))
@@ -163,7 +189,8 @@ def ask(folder, node, provider, key, question, most, receipt, *, seller=None, mo
         need(chain.balances.get(me, 0) >= b["price"], "not enough coins")
         payment = n.entry(chain, key, kind="payment", to=who, amount=b["price"], nonce=chain.nonces.get(me, 0) + 1, memo=digest("question", [question, salt]))
         request = dict(question=question, salt=salt, payment=payment)
-        n.write(receipt, request)
+        need(len(o.encode(request)) <= MAX_REQUEST_BYTES, "encoded question too large")
+        save_receipt(receipt, request)
     reply = n.fetch(provider + "/ask", request, timeout=400)
     a = reply["body"]
     exact(a, "answer chain kind memo model", "answer")
@@ -199,7 +226,6 @@ def main(argv=None):
         if a.do == "ask":
             return print(ask(a.folder, a.node, a.provider, a.key, a.question, a.most, a.receipt,
                              seller=a.seller, model=a.model))
-        import os
         provider = Provider(a.folder, a.node, a.key, a.price, os.environ.get("OMC_MODEL", "qwen3"),
                             max_calls=a.max_calls, minutes=a.minutes)
         provider.server(a.host, a.port).serve_forever()

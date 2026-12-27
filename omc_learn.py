@@ -12,7 +12,7 @@ import re
 import sys
 
 from omc_commons import Commons
-from omc_open import Refused, load, need
+from omc_open import Refused, encode, load, need
 
 VERSION = "lean-ngrams-1"
 
@@ -72,6 +72,17 @@ def train(book):
     return model
 
 
+def verify(book, model):
+    """Rebuild from a separately checked checkpoint. A file's own recommendation is not evidence."""
+    need(isinstance(model, dict) and model.get("version") == VERSION, "different model version")
+    need((model.get("network"), model.get("height"), model.get("head")) ==
+         (book.chain.id, book.chain.height, book.chain.head), "different ledger checkpoint")
+    expected = train(book)
+    need(encode(model) == encode(expected), "model counts, training provenance or holdout result differ")
+    return dict(verified=True, height=expected["height"], head=expected["head"],
+                decision=expected["evaluation"]["decision"])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="action", required=True)
@@ -79,6 +90,9 @@ def main():
     t.add_argument("folder")
     t.add_argument("out", help="new private model file")
     t.add_argument("--node", help="also read newer blocks from a peer")
+    v = sub.add_parser("verify", help="recompute a saved model and holdout from an exact local ledger checkpoint")
+    v.add_argument("folder")
+    v.add_argument("model")
     s = sub.add_parser("suggest", help="suggest a token for a Lean prefix on stdin, without executing it")
     s.add_argument("model")
     args = p.parse_args()
@@ -88,6 +102,8 @@ def main():
             with Path(args.out).open("x", encoding="utf-8") as f:
                 json.dump(model, f, ensure_ascii=False)
             print(json.dumps({k:v for k,v in model.items() if k != "counts"}, indent=2))
+        elif args.action == "verify":
+            print(json.dumps(verify(Commons(args.folder), load(args.model))))
         else:
             model = load(args.model)
             need(model["version"] == VERSION, "different tokenizer")

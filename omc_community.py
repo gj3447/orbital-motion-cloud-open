@@ -27,6 +27,21 @@ class Community:
         self.members = {}
         self.approved = 0
 
+    def fork(self):
+        """Private mutable rows for a trial block. Leaves are strings, integers and flags."""
+        def ballot(record):
+            return dict(record, votes={key: vote.copy() for key, vote in record["votes"].items()})
+
+        trial = Community()
+        trial.approved = self.approved
+        trial.members = {key: member.copy() for key, member in self.members.items()}
+        for task, proposal in self.calls.items():
+            row = ballot(proposal)
+            if proposal["appeal"]:
+                row["appeal"] = ballot(proposal["appeal"])
+            trial.calls[task] = row
+        return trial
+
     def totals(self, c):
         active = [p for p in self.calls.values() if p["status"] == "OPEN"]
         held = sum(p["pool"] for p in active)

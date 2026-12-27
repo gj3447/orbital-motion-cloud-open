@@ -247,10 +247,11 @@ class Chain:
             need(sum(self.balances.values()) + self.commons == self.supply, "fund conservation failed")
 
     def fork(self):
-        """Copy that can be changed; the Lean results are shared."""
+        """Isolate mutable ledger state. Task/genesis inputs are read-only; Lean results are shared."""
         new = copy.copy(self)
+        new.validators = self.validators.copy()
         if self.board:
-            new.board = copy.deepcopy(self.board)
+            new.board = self.board.fork()
         new.balances, new.nonces, new.solved, new.seals = dict(self.balances), dict(self.nonces), dict(self.solved), dict(self.seals)
         return new
 
