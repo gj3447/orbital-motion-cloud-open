@@ -1,0 +1,282 @@
+#![dialect(Rust)]
+// Errors, files, digests, signatures and the pipe to the launcher.
+use crate::hash;
+use crate::json::{self, obj, s, J};
+use crate::wire;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub enum E {
+    /// The rules say no.
+    Refused(String),
+    /// Says nothing about a proof: this computer may just be busy.
+    Slow(String),
+    /// A value of the wrong shape.
+    Bad(String),
+    /// This computer or the network failed.
+    Io(String),
+    /// Another node answered with this status.
+    Http(u16, String),
+}
+pub type R<T> = Result<T, E>;
+
+impl fmt::Display for E {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            E::Refused(w) | E::Slow(w) | E::Bad(w) | E::Io(w) => f.write_str(w),
+            E::Http(code, w) => { f.write_str(&code.to_string())?; f.write_str(" ")?; f.write_str(w) }
+        }
+    }
+}
+impl From<std::io::Error> for E { fn from(e: std::io::Error) -> E { E::Io(e.to_string()) } }
+
+pub fn no<T>(why: &str) -> R<T> { Err(E::Refused(why.to_string())) }
+pub fn need(ok: bool, why: &str) -> R<()> { if ok { Ok(()) } else { no(why) } }
+
+pub fn exact(value: &J, fields: &str, what: &str) -> R<()> {
+    let names: Vec<&str> = fields.split_whitespace().collect();
+    let ok = match value.as_obj() { Some(m) => m.len() == names.len() && names.iter().all(|k| m.contains_key(*k)), None => false };
+    if ok { Ok(()) } else { Err(E::Refused(format!("wrong fields in {}", what))) }
+}
+pub fn hex96(t: &str) -> bool { t.len() == 96 && t.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) }
+pub fn is_address(t: &str) -> bool { t.len() == 100 && t.starts_with("omc1") && hex96(&t[4..]) }
+pub fn head(t: &str, count: usize) -> String { t.chars().take(count).collect() }
+pub fn first_line(t: &str) -> &str { t.lines().next().unwrap_or("") }
+pub fn env(name: &str) -> Option<String> { std::env::var(name).ok().filter(|v| !v.is_empty()) }
+
+/// The repository: problems, the first ledger and the page template.
+pub fn root() -> PathBuf { PathBuf::from(env("OMC_ROOT").unwrap_or_else(|| String::from("."))) }
+
+// ---------- the launcher ----------
+
+struct Launcher { next: Mutex<u64>, out: Mutex<()>, waiting: Mutex<HashMap<u64, SyncSender<Vec<Vec<u8>>>>> }
+static LAUNCHER: OnceLock<Launcher> = OnceLock::new();
+
+fn launcher() -> &'static Launcher {
+    LAUNCHER.get_or_init(|| {
+        std::thread::spawn(|| {
+            let mut input = std::io::BufReader::new(std::io::stdin());
+            while let Some((_, id, parts)) = wire::take(&mut input) {
+                let to = launcher().waiting.lock().unwrap().remove(&id);
+                if let Some(to) = to { let _ = to.try_send(parts); }
+            }
+            std::process::exit(1); // the launcher is gone, and nobody should keep voting unseen
+        });
+        Launcher { next: Mutex::new(1), out: Mutex::new(()), waiting: Mutex::new(HashMap::new()) }
+    })
+}
+fn tell(kind: u8, id: u64, parts: &[&[u8]]) {
+    let _one = launcher().out.lock().unwrap();
+    let mut out = std::io::stdout();
+    if out.write_all(&wire::frame(kind, id, parts)).is_err() || out.flush().is_err() { std::process::exit(1); }
+}
+pub fn say(text: &str) { tell(b'o', 0, &[text.as_bytes(), b"\n"]); }
+
+fn request(kind: u8, parts: &[&[u8]], limit: Duration) -> R<Vec<Vec<u8>>> {
+    let (send, receive) = sync_channel(1);
+    let id = { let mut n = launcher().next.lock().unwrap(); *n += 1; *n };
+    launcher().waiting.lock().unwrap().insert(id, send);
+    tell(kind, id, parts);
+    receive.recv_timeout(limit).map_err(|_| E::Io(String::from("the launcher does not answer")))
+}
+pub fn input() -> R<Vec<u8>> { Ok(request(b'i', &[], Duration::from_secs(86400))?.concat()) }
+
+pub struct Done { pub code: Option<i32>, pub late: bool, pub out: Vec<u8>, pub err: String }
+
+/// Run one of the outside tools the launcher allows.
+pub fn exec(args: &[String], stdin: &[u8], seconds: u64) -> R<Done> {
+    let limit = (seconds * 1000).to_string();
+    let mut parts: Vec<&[u8]> = vec![limit.as_bytes(), stdin];
+    for a in args { parts.push(a.as_bytes()); }
+    let r = request(b'r', &parts, Duration::from_secs(seconds + 20))?;
+    if r.len() != 3 { return Err(E::Io(String::from("broken launcher answer"))); }
+    let status = String::from_utf8_lossy(&r[0]).into_owned();
+    let err = String::from_utf8_lossy(&r[2]).into_owned();
+    if status == "failed" { return Err(E::Io(err)); }
+    Ok(Done { code: status.parse::<i32>().ok(), late: status == "timeout", out: r[1].clone(), err })
+}
+pub fn words(args: &[&str]) -> Vec<String> { args.iter().map(|a| a.to_string()).collect() }
+pub fn text_of(path: &Path) -> String { path.to_string_lossy().into_owned() }
+
+// ---------- files ----------
+
+pub fn random(count: usize) -> R<Vec<u8>> {
+    let mut out = vec![0u8; count];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut out)?;
+    Ok(out)
+}
+pub fn token() -> R<String> { Ok(hash::hex(&random(32)?)) }
+pub fn exists(path: &Path) -> bool { std::fs::symlink_metadata(path).is_ok() }
+fn at(path: &Path, e: std::io::Error) -> E { E::Io(format!("{}: {}", path.to_string_lossy(), e)) }
+pub fn read_text(path: &Path) -> R<String> { std::fs::read_to_string(path).map_err(|e| at(path, e)) }
+pub fn load(path: &Path) -> R<J> {
+    json::parse(&std::fs::read(path).map_err(|e| at(path, e))?).map_err(|e| E::Refused(format!("{}: {}", path.to_string_lossy(), e)))
+}
+/// Create a file that must not exist yet.
+pub fn write_new(path: &Path, text: &str, mode: u32) -> R<()> {
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path).map_err(|e| at(path, e))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+pub fn folder_of(path: &Path) -> PathBuf {
+    match path.parent() { Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(), _ => PathBuf::from(".") }
+}
+fn settle(path: &Path) -> R<()> { if !faking() { std::fs::File::open(path)?.sync_all()?; } Ok(()) }
+/// Replace a file so that a crash leaves either the old or the new content.
+pub fn write(path: &Path, value: &J) -> R<()> {
+    let parent = folder_of(path);
+    std::fs::create_dir_all(&parent)?;
+    let tmp = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
+    let mut f = std::fs::File::create(&tmp).map_err(|e| at(&tmp, e))?;
+    f.write_all(json::pretty(value, 1).as_bytes())?;
+    f.write_all(b"\n")?;
+    if !faking() { f.sync_all()?; }
+    std::fs::rename(&tmp, path)?;
+    settle(&parent)
+}
+/// Publish a complete private file once, even when two programs try at the same moment.
+pub fn publish(path: &Path, text: &str, taken: &str) -> R<()> {
+    let parent = folder_of(path);
+    std::fs::create_dir_all(&parent)?;
+    let part = parent.join(format!(".omc-{}", &token()?[..24]));
+    write_new(&part, text, 0o600)?;
+    let linked = std::fs::hard_link(&part, path);
+    let _ = std::fs::remove_file(&part);
+    if linked.is_err() { return if exists(path) { no(taken) } else { Err(at(path, linked.unwrap_err())) }; }
+    settle(&parent)
+}
+/// Sorted names of the files with this ending.
+pub fn listing(folder: &Path, ending: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(dir) = std::fs::read_dir(folder) {
+        for e in dir { if let Ok(e) = e {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(ending) && !name.starts_with('.') { out.push(name); }
+        } }
+    }
+    out.sort();
+    out
+}
+pub struct Temp { pub path: PathBuf }
+impl Temp {
+    pub fn new() -> R<Temp> { Temp::inside(&PathBuf::from(env("TMPDIR").unwrap_or_else(|| String::from("/tmp")))) }
+    pub fn inside(parent: &Path) -> R<Temp> {
+        let path = parent.join(format!("omc-{}", &token()?[..24]));
+        std::fs::create_dir(&path).map_err(|e| at(&path, e))?;
+        let t = Temp { path };
+        std::fs::set_permissions(&t.path, std::fs::Permissions::from_mode(0o700))?;
+        Ok(t)
+    }
+    pub fn file(&self, name: &str) -> PathBuf { self.path.join(name) }
+}
+impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.path); } }
+
+// ---------- digests, ML-DSA-65 keys and signatures (FIPS 204) through OpenSSL ----------
+
+pub fn digest(kind: &str, value: &J) -> String {
+    let mut data = format!("omc-open/{}/1\0", kind).into_bytes();
+    data.extend_from_slice(json::encode(value).as_bytes());
+    hash::hex(&hash::sha384(&data))
+}
+
+// `omc-open test` runs thousands of simulated rounds; there an address is its own key. No command switches this on.
+static FAKE: AtomicU32 = AtomicU32::new(0);
+pub fn faking() -> bool { FAKE.load(Ordering::Relaxed) == 1 }
+pub fn fake(on: bool) { FAKE.store(on as u32, Ordering::Relaxed); }
+
+fn openssl(args: Vec<String>, stdin: &[u8]) -> R<Vec<u8>> {
+    let mut all = vec![env("OMC_OPENSSL").unwrap_or_else(|| String::from("openssl"))];
+    all.extend(args);
+    let p = exec(&all, stdin, 60)?;
+    if p.late { return Err(E::Io(String::from("OpenSSL does not answer"))); }
+    if p.code != Some(0) { return Err(E::Refused(format!("OpenSSL refused: {}", head(p.err.trim(), 200)))); }
+    Ok(p.out)
+}
+pub fn new_key(path: &Path) -> R<String> {
+    if exists(path) { return no("that file already exists"); }
+    let pem = openssl(words(&["genpkey", "-algorithm", "ML-DSA-65"]), b"")?;
+    write_new(path, &String::from_utf8_lossy(&pem), 0o600)?;
+    address_of(path)
+}
+pub fn public_key(key: &Path) -> R<String> {
+    if faking() { return Ok(text_of(key)); }
+    Ok(hash::to_base64(&openssl(words(&["pkey", "-in", &text_of(key), "-pubout", "-outform", "DER"]), b"")?))
+}
+pub fn address(public: &J) -> R<String> {
+    let t = match public.as_str() { Some(t) => t, None => return no("public key must be text") };
+    if faking() { return Ok(t.to_string()); }
+    let raw = hash::from_base64(t).ok_or_else(|| E::Bad(String::from("public key is not base64")))?;
+    if raw.len() != 1974 { return no("not an ML-DSA-65 public key"); }
+    let mut data = b"omc-open/address/1\0".to_vec();
+    data.extend_from_slice(&raw);
+    Ok(format!("omc1{}", hash::hex(&hash::sha384(&data))))
+}
+pub fn address_of(key: &Path) -> R<String> { address(&J::Str(public_key(key)?)) }
+
+pub fn sign(body: J, key: &Path) -> R<J> {
+    let public = J::Str(public_key(key)?);
+    if faking() { return Ok(obj(vec![("body", body), ("public_key", public), ("signature", s(""))])); }
+    let d = Temp::new()?;
+    let m = d.file("m");
+    std::fs::write(&m, json::encode(&body))?;
+    let made = openssl(words(&["pkeyutl", "-sign", "-inkey", &text_of(key), "-rawin", "-in", &text_of(&m)]), b"")?;
+    Ok(obj(vec![("body", body), ("public_key", public), ("signature", J::Str(hash::to_base64(&made)))]))
+}
+
+struct Seen { known: HashMap<[u8; 48], String>, order: VecDeque<[u8; 48]> }
+static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
+
+/// Address that really signed this packet. Packets that already passed are remembered.
+pub fn signer(packet: &J) -> R<String> {
+    exact(packet, "body public_key signature", "signed packet")?;
+    if !packet.exact_numbers() { return no("packets may not contain fractions"); }
+    let who = address(packet.at("public_key")?)?;
+    if faking() { return Ok(who); }
+    let name = hash::sha384(json::encode(packet).as_bytes());
+    let seen = SEEN.get_or_init(|| Mutex::new(Seen { known: HashMap::new(), order: VecDeque::new() }));
+    if let Some(w) = seen.lock().unwrap().known.get(&name) { return Ok(w.clone()); }
+    let bytes = |field: &str| -> R<Vec<u8>> { hash::from_base64(packet.str(field)?).ok_or_else(|| E::Bad(format!("{} is not base64", field))) };
+    let d = Temp::new()?;
+    let (m, g, k) = (d.file("m"), d.file("s"), d.file("k"));
+    std::fs::write(&m, json::encode(packet.at("body")?))?;
+    std::fs::write(&g, bytes("signature")?)?;
+    std::fs::write(&k, bytes("public_key")?)?;
+    openssl(words(&["pkeyutl", "-verify", "-pubin", "-inkey", &text_of(&k), "-keyform", "DER", "-rawin", "-in", &text_of(&m), "-sigfile", &text_of(&g)]), b"")?;
+    let mut seen = seen.lock().unwrap();
+    if seen.known.insert(name, who.clone()).is_none() {
+        seen.order.push_back(name);
+        if seen.order.len() > 20000 { if let Some(old) = seen.order.pop_front() { seen.known.remove(&old); } }
+    }
+    Ok(who)
+}
+
+// ---------- amounts ----------
+
+/// Whole smallest units from a decimal text, without ever rounding.
+pub fn coins(text: &str, unit: u64) -> R<u64> {
+    let t = text.trim();
+    let (whole, part) = match t.split_once('.') { Some((a, b)) => (a, b.trim_end_matches('0')), None => (t, "") };
+    let digits = format!("{}{}", whole, part);
+    if digits.is_empty() && !t.contains('0') || digits.len() > 25 || !digits.bytes().all(|c| c.is_ascii_digit()) { return no("amount must be a number"); }
+    let value = digits.parse::<u128>().unwrap_or(0).checked_mul(unit as u128);
+    let scale = 10u128.pow(part.len() as u32);
+    match value {
+        Some(v) if v > 0 && v % scale == 0 && v / scale <= u64::MAX as u128 => Ok((v / scale) as u64),
+        _ => Err(E::Refused(format!("smallest amount is 1/{}", unit))),
+    }
+}
+pub fn amount(n: u64, unit: u64) -> String {
+    if unit == 1 { return n.to_string(); }
+    if unit != 1000 { return format!("{}/{}", n, unit); }
+    let t = format!("{}.{:03}", n / 1000, n % 1000);
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
+}

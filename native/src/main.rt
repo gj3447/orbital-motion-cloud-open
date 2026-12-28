@@ -1,43 +1,171 @@
 #![dialect(Rust)]
+// Orbital Motion Cloud Open: solve Lean problems, earn test coins, run a node, and re-check every block yourself.
 mod ballot;
+mod base;
+mod chain;
+mod commons;
+mod community;
+mod core;
+mod handoff;
+mod hash;
+mod json;
+mod lean;
 mod learn;
+mod ledger;
+mod model;
 mod money;
-use std::io::{BufRead, Write};
+mod net;
+mod node;
+mod options;
+mod study;
+mod tests;
+mod trial;
+mod unicode;
+mod wire;
 
-fn run(line: &str) -> Option<Vec<u64>> {
-    let mut input = line.split_whitespace();
-    let cmd = input.next()?;
-    let mut args = Vec::new();
-    for field in input { args.push(field.parse::<u64>().ok()?); }
-    match cmd {
-        "version" => Some(vec![1]),
-        "fit" | "score" | "pick" | "split" => learn::run(cmd, &args),
-        "advance" | "rounds" | "quorum" | "leader" | "majority" | "seal" | "block" => ballot::run(cmd, &args),
-        _ => money::run(cmd, &args),
+use base::*;
+use json::{n, obj, s, J};
+use ledger::Ledger;
+use node::Out;
+use options::Args;
+use std::path::Path;
+
+/// Group, command, words, meaning.
+const COMMANDS: &[(&str, &str, &str, &str)] = &[
+    ("", "key", "file", "create your secret ML-DSA-65 key file and show your address"),
+    ("", "tasks", "", "list problems and rewards"),
+    ("", "show", "task", "print one problem"),
+    ("", "check", "task proof", "check your proof file with Lean"),
+    ("", "tried", "task", "show failed attempts others shared for one problem"),
+    ("", "share", "task key", "sign your failed attempts at one problem into attempts/ for a pull request"),
+    ("", "solve", "task proof --attempts=", "let a model write the proof (OMC_MODEL_URL, OMC_MODEL, OMC_MODEL_KEY)"),
+    ("", "claim", "task proof key out", "test-1: sign a checked proof; writes a claim file to submit"),
+    ("", "send", "to amount key out", "test-1: sign a coin transfer; writes a file to submit"),
+    ("", "audit", "", "test-1: re-check every signature, balance and proof from the first block"),
+    ("", "balances", "", "test-1: show balances after checking signatures (audit also re-runs proofs)"),
+    ("", "seal", "key entries+", "test-1 checker only: re-check submitted files and append a block"),
+    ("", "demo", "out", "try the community rules with four local nodes and throwaway keys"),
+    ("", "ready", "", "check that Lean, its sandbox and OpenSSL work on this computer"),
+    ("", "test", "--only*", "check this build against its own test suite"),
+    ("node", "init", "folder --network: --coin= --cap= --validator* --work= --commons= --community", "write the genesis of a new network"),
+    ("node", "run", "folder --key= --host= --port= --peer* --record= --limit=", "run a node; a validator's --key votes, without it the node checks, stores and passes on"),
+    ("node", "audit", "folder", "re-check every signature, balance and proof from the first block"),
+    ("node", "mirror", "folder out --height: --head: --peer*", "copy only verified public blocks to a new node folder"),
+    ("node", "claim", "folder node task proof key", "seal a proof, wait for the block, then reveal it"),
+    ("node", "send", "folder node to amount key", "send coins"),
+    ("node", "board", "folder --node= --address= --key=", "list proposed problems, reviews and available funds"),
+    ("node", "nominate", "folder node key task --reward: --note:", "propose an installed task and a price"),
+    ("node", "review", "folder node key task --proposal: --vote: --note:", "validator: vote on a specific proposal"),
+    ("node", "appeal", "folder node key task --proposal: --note:", "proposer: request one new review after rejection"),
+    ("node", "join", "folder node key task --proposal: --blocks: --new-key", "consent to one funded task for a bounded block window"),
+    ("node", "leave", "folder node key", "withdraw your current task consent; keeps earlier awards"),
+    ("node", "handoff-plan", "folder out", "recheck local blocks and start a private handoff plan"),
+    ("node", "ready", "folder plan key out", "candidate: check local state and sign readiness, not a vote"),
+    ("node", "handoff-check", "folder plan --ready*", "check proposed groups and readiness without voting"),
+    ("node", "approve", "folder node key out --validator* --plan= --ready*", "validator: sign a new list of validators; writes a file"),
+    ("node", "council", "folder node key approvals+ --plan= --ready*", "submit a new list of validators with enough approvals"),
+    ("model", "serve", "folder node key --price= --host= --port= --max-calls= --minutes=", "offer the model at OMC_MODEL_URL (OMC_MODEL, OMC_MODEL_KEY) for coins"),
+    ("model", "offers", "folder providers+", "compare signed offers at known URLs without paying"),
+    ("model", "ask", "folder node provider key receipt question? --most= --seller= --model=", "pay for one question; run again with the same receipt if the answer got lost"),
+    ("commons", "report", "folder --node= --address= --receipt= --export= --html=", "show fees, paid bonuses and still unspent funds"),
+    ("commons", "solve", "folder task proof --node= --example: --attempts=", "send one rechecked example and a new problem to your configured model"),
+    ("learn", "train", "folder out --node=", "recheck the full ledger, train on the first two thirds and score the rest"),
+    ("learn", "verify", "folder model", "recompute a saved model and holdout from an exact local ledger checkpoint"),
+    ("learn", "suggest", "model", "suggest a token for a Lean prefix on standard input, without executing it"),
+];
+
+fn help(only: &str) {
+    say("omc-open: solve Lean problems, earn test coins, run a node, and re-check every block yourself.\nx? is optional, x+ one or more, --x: required, --x* repeatable\n");
+    for (group, name, spec, text) in COMMANDS.iter().filter(|c| only.is_empty() || c.0 == only) {
+        say(&format!("omc-open {}{}{} {}\n    {}", group, if group.is_empty() { "" } else { " " }, name, spec, text));
+    }
+}
+
+fn basic(what: &str, a: &Args, out: Out<'_>) -> R<i32> {
+    let here = root();
+    match what {
+        "key" => { out(&new_key(Path::new(a.one("file")))?); return Ok(0); }
+        "demo" => { trial::newcomer(Some(Path::new(a.one("out"))))?; out(&format!("wrote {}; open index.html there", a.one("out"))); return Ok(0); }
+        "ready" => { lean::self_test()?; let d = Temp::new()?; let who = new_key(&d.file("k"))?; need(signer(&sign(obj(vec![("ready", s(&who))]), &d.file("k"))?)? == who, "OpenSSL cannot sign")?; out("ready"); return Ok(0); }
+        "test" => return tests::run(a.all("only"), out),
+        "seal" => {
+            let mut entries = Vec::new();
+            for f in a.all("entries") { entries.push(load(Path::new(f))?); }
+            out(&text_of(&Ledger::open(&here, false)?.seal(entries, Path::new(a.one("key")))?));
+            return Ok(0);
+        }
+        "tasks" => {
+            let done = Ledger::open(&here, false)?.solved;
+            for t in lean::tasks(&here)?.values() { out(&format!("{}  {:>4}  {}  {}", t.id, t.reward, if done.contains_key(&t.id) { "solved" } else { "open  " }, t.title)); }
+            return Ok(0);
+        }
+        "show" | "check" | "tried" | "share" | "solve" => {
+            let every = lean::tasks(&here)?;
+            let t = every.get(a.one("task")).ok_or_else(|| E::Refused(String::from("unknown problem")))?;
+            let notes = lean::notes_file();
+            match what {
+                "show" => {
+                    out(&format!("{}\n{} := by", t.context, t.statement));
+                    let count = lean::tried(t, &here).len();
+                    if count > 0 { out(&format!("-- {} failed attempts shared so far: omc-open tried {}", count, t.id)); }
+                }
+                "tried" => for (who, proof, error) in lean::tried(t, &here) {
+                    out(&format!("== {}… failed (Lean's verdict as reported by the signer)\n{}\n-- {}\n", &who[..16], proof, head(first_line(&error), 300)));
+                },
+                "share" => {
+                    let (file, count) = lean::share(&notes, t, Path::new(a.one("key")), &here)?;
+                    out(&format!("wrote {} ({} failed attempts). Send it as a pull request; it is public from then on.", text_of(&file), count));
+                }
+                "check" => { lean::checked(&notes, t, &lean::proof_file(a.one("proof"))?)?; out("accepted"); }
+                _ => {
+                    let file = Path::new(a.one("proof"));
+                    need(!exists(file), "that file already exists")?;
+                    write_new(file, &format!("{}\n", lean::solve(t, a.number("attempts", 5)?, "", &notes, &|p| lean::ask_model(p))?), 0o644)?;
+                    out("accepted");
+                }
+            }
+            return Ok(0);
+        }
+        _ => {}
+    }
+    let mut l = Ledger::open(&here, what == "audit")?;
+    if what == "audit" || what == "balances" { out(&json::pretty(&l.summary(), 1)); return Ok(0); }
+    let key = Path::new(a.one("key"));
+    let body = if what == "claim" {
+        let t = l.tasks.get(a.one("task")).cloned().ok_or_else(|| E::Refused(String::from("unknown problem")))?;
+        let proof = lean::proof_file(a.one("proof"))?;
+        lean::check_proof(&t, &proof, true)?;
+        obj(vec![("kind", s("proof")), ("chain", s(&l.chain)), ("task", s(&t.id)), ("task_digest", s(&t.digest)), ("proof", s(&proof))])
+    } else {
+        let nonce = *l.nonces.get(&address_of(key)?).unwrap_or(&0) + 1;
+        obj(vec![("kind", s("transfer")), ("chain", s(&l.chain)), ("to", s(a.one("to"))), ("amount", n(a.number("amount", 0)?)), ("nonce", n(nonce))])
+    };
+    let packet: J = sign(body, key)?;
+    l.apply(&packet)?;
+    write_new(Path::new(a.one("out")), &format!("{}\n", json::pretty(&packet, 1)), 0o644)?;
+    out(&format!("wrote {}", a.one("out")));
+    Ok(0)
+}
+
+pub fn dispatch(words: &[String], out: Out<'_>) -> R<i32> {
+    let groups = ["node", "model", "commons", "learn"];
+    let group = words.first().map(|w| w.as_str()).filter(|w| groups.contains(w)).unwrap_or("");
+    let rest = if group.is_empty() { words } else { &words[1..] };
+    if rest.is_empty() || rest.iter().take_while(|w| *w != "--").any(|w| w == "--help" || w == "-h") { help(group); return Ok(if rest.is_empty() { 2 } else { 0 }); }
+    let what = rest[0].as_str();
+    let c = match COMMANDS.iter().find(|c| c.0 == group && c.1 == what) { Some(c) => c, None => { eprintln!("unknown command: {}. Try --help", what); return Ok(2); } };
+    let a = match Args::read(c.2, &rest[1..]) { Ok(a) => a, Err(why) => { eprintln!("{}\nusage: omc-open {} {} {}", why, group, what, c.2); return Ok(2); } };
+    match group {
+        "node" => node::command(what, &a, out),
+        "model" => model::command(what, &a, out),
+        "commons" => commons::command(what, &a, out),
+        "learn" => study::command(what, &a, out),
+        _ => basic(what, &a, out),
     }
 }
 
 fn main() {
-    let stdin = std::io::stdin();
-    let mut input = stdin.lock();
-    let mut line = String::new();
-    let mut out = std::io::stdout();
-    loop {
-        line.clear();
-        match input.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {},
-            Err(_) => std::process::exit(1),
-        }
-        let mut reply = String::new();
-        match run(&line) {
-            None => reply.push_str("invalid"),
-            Some(values) => for v in values {
-                if !reply.is_empty() { reply.push(' '); }
-                reply.push_str(&v.to_string());
-            }
-        }
-        reply.push('\n');
-        if out.write_all(reply.as_bytes()).is_err() || out.flush().is_err() { break; }
-    }
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let code = match dispatch(&words, &mut |t| say(t)) { Ok(c) => c, Err(why) => { eprintln!("refused: {}", why); 1 } };
+    std::process::exit(code);
 }

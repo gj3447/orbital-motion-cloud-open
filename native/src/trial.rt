@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+// Four local nodes with throwaway keys: propose, review, join, prove, pay, leave. Used as the demo and as a test.
+use crate::base::*;
+use crate::chain::Chain;
+use crate::commons::Commons;
+use crate::community;
+use crate::json::{self, n, obj, s, strs, J};
+use crate::model::{self, Buy, Provider};
+use crate::net::{self, fetch, Stop};
+use crate::node::{self, Running, Settings};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub fn that(ok: bool, what: &str) -> R<()> { if ok { Ok(()) } else { Err(E::Bad(format!("TEST: {}", what))) } }
+/// Succeeds only when the rules refuse, for a reason that contains `why`.
+pub fn refused<T>(r: R<T>, why: &str) -> R<()> {
+    match r {
+        Err(E::Refused(w)) => that(w.contains(why), &format!("refused for another reason: {}", w)),
+        Err(e) => Err(E::Bad(format!("TEST: failed instead of refusing: {}", e))),
+        Ok(_) => Err(E::Bad(format!("TEST: accepted, but should be refused: {}", why))),
+    }
+}
+pub fn call(words: &[&str]) -> R<String> {
+    let mut text = String::new();
+    let list: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+    let code = crate::dispatch(&list, &mut |t| { text.push_str(t); text.push('\n'); })?;
+    if code == 0 { Ok(text) } else { Err(E::Refused(format!("exit {}: {}", code, text))) }
+}
+pub fn proof_one() -> R<String> {
+    let block = load(&root().join("chain/000001.json"))?;
+    Ok(block.at("body")?.arr("entries")?[0].at("body")?.str("proof")?.to_string())
+}
+pub const PROOF_TWO: &str = "  induction xs with\n  | nil => rfl\n  | cons x xs ih => simp [total, double, ih]; omega";
+
+pub fn ports(count: usize) -> R<Vec<u16>> {
+    let mut held = Vec::new();
+    for _ in 0..count { held.push(std::net::TcpListener::bind("127.0.0.1:0")?); }
+    let mut out = Vec::new();
+    for h in &held { out.push(h.local_addr()?.port()); }
+    Ok(out)
+}
+pub fn url(port: u16) -> String { format!("http://127.0.0.1:{}", port) }
+pub fn boot(folder: &Path, key: Option<&Path>, port: u16, all: &[u16], record: &Path, limit: u64) -> R<Running> {
+    let peers = all.iter().filter(|p| **p != port).map(|p| url(*p)).collect();
+    node::start(Settings { folder: folder.to_path_buf(), key: key.map(|k| k.to_path_buf()), host: String::from("127.0.0.1"), port, peers, record: Some(record.to_path_buf()), limit, pause: 4.0 }, false)
+}
+pub fn status(port: u16) -> R<J> { fetch(&format!("{}/status", url(port)), None, 5) }
+pub fn wait(what: &str, seconds: u64, ok: &dyn Fn() -> R<bool>) -> R<()> {
+    for _ in 0..seconds * 5 {
+        if let Ok(true) = ok() { return Ok(()); }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    that(false, what)
+}
+pub fn community_genesis(validators: &[String], cap: u64, bits: u64) -> J {
+    obj(vec![("network", s("trial")), ("coin", s("tMHC")), ("validators", strs(validators)), ("rules", s(community::RULES)), ("work_bits", n(bits)), ("commons_percent", n(10)),
+             ("unit", n(1000)), ("nonce", s("local")), ("founder", obj(vec![("mode", s("none")), ("percent", n(0)), ("address", J::Null)])), ("supply_cap", n(cap))])
+}
+fn copy(from: &Path, to: &Path) -> R<()> {
+    std::fs::create_dir(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (a, b): (PathBuf, PathBuf) = (e.path(), to.join(e.file_name()));
+        if e.file_type()?.is_dir() { copy(&a, &b)?; } else { std::fs::copy(&a, &b)?; }
+    }
+    Ok(())
+}
+
+pub fn newcomer(keep: Option<&Path>) -> R<()> {
+    if let Some(out) = keep { need(!exists(out), "choose a new output directory")?; }
+    let t = Temp::new()?;
+    let d = t.path.clone();
+    let names = ["a", "b", "c", "d"];
+    let mut who = Vec::new();
+    for k in names.iter() { who.push(new_key(&d.join(k))?); }
+    for k in ["author", "first", "next"].iter() { new_key(&d.join(k))?; }
+    let g = community_genesis(&who, 10_000, 5);
+    let ports = ports(4)?;
+    write(&d.join("mine/genesis.json"), &g)?;
+    let mut nodes = Vec::new();
+    for (i, k) in names.iter().enumerate() {
+        let folder = d.join(format!("node-{}", k));
+        write(&folder.join("genesis.json"), &g)?;
+        nodes.push(boot(&folder, Some(&d.join(k)), ports[i], &ports, &d.join(format!("record-{}", k)), 200)?);
+    }
+    let (mine, home) = (text_of(&d.join("mine")), url(ports[0]));
+    let key = |k: &str| text_of(&d.join(k));
+    let act = |what: &str, k: &str, more: &[&str]| -> R<J> {
+        let k = key(k);
+        let mut w = vec!["node", what, mine.as_str(), home.as_str(), k.as_str()];
+        w.extend_from_slice(more);
+        json::parse(call(&w)?.as_bytes())
+    };
+    let claim = |k: &str, task: &str, proof: &str| -> R<String> { call(&["node", "claim", &mine, &home, task, proof, &key(k)]) };
+    let propose = |task: &str, price: &str, note: &str| -> R<(String, String)> {
+        let id = act("nominate", "author", &[task, "--reward", price, "--note", note])?.at("calls")?.at(task)?.str("id")?.to_string();
+        let mut state = String::new();
+        for (k, why) in names.iter().zip(["연습 문제의 원문 확인", "공개 검사 조건에 동의", "제안한 보상액에 동의"].iter()) {
+            state = act("review", k, &[task, "--proposal", &id, "--vote", "yes", "--note", why])?.at("calls")?.at(task)?.str("status")?.to_string();
+        }
+        Ok((id, state))
+    };
+    let me = |v: &J, field: &str| -> R<J> { Ok(v.at("participant")?.at(field)?.clone()) };
+
+    let (first, state) = propose("001", "10", "목록 순서를 바꿔도 합이 유지되는지 검증합니다.")?;
+    that(state == "OPEN", "the first proposal is funded")?;
+    let fresh = act("join", "wallet", &["001", "--proposal", &first, "--blocks", "100", "--new-key"])?;
+    that(me(&fresh, "balance")? == n(0), "a new wallet starts empty")?;
+    let proof = key("proof.txt");
+    write_new(Path::new(&proof), &proof_one()?, 0o644)?;
+    that(claim("wallet", "001", &proof)?.contains("balance 10"), "the first proof pays 10")?;
+    let left = act("leave", "wallet", &[])?;
+    that(me(&left, "consent")?.at("active")? == &J::Bool(false) && me(&left, "balance")? == n(10_000), "leaving keeps the award")?;
+
+    let (second, state) = propose("002", "0.05", "목록 원소를 한 번씩 더 넣으면 합이 두 배가 되는지 검증합니다.")?;
+    that(state == "WAITING_FUNDS", "no coins are left for the second proposal")?;
+    let join = ["002", "--proposal", second.as_str(), "--blocks", "40"];
+    refused(act("join", "next", &join), "not funded")?;
+    let shop = Provider::new(Path::new(&mine), &home, &d.join("first"), "0.5", "demo", Arc::new(|_: &str| Ok(String::from("fixed"))), None, None)?;
+    let stop = Stop::new();
+    let at = model::open_shop(Arc::new(shop), "127.0.0.1", 0, stop.clone())?;
+    let bought = model::ask(&Buy { folder: Path::new(&mine), node: &home, provider: &format!("http://{}", at), key: &d.join("wallet"), question: Some("demo"), most: "0.5",
+                                   receipt: &d.join("receipt"), seller: None, model: None });
+    stop.set();
+    net::wake(at);
+    that(bought? == "fixed", "the paid answer arrives")?;
+    let active = act("join", "next", &join)?;
+    that(active.at("pool_reserved")? == &n(50) && active.at("mint_available")? == &n(0), "the model fee funds the second proposal")?;
+    let proof = key("proof-two.txt");
+    write_new(Path::new(&proof), PROOF_TWO, 0o644)?;
+    act("leave", "next", &[])?;
+    refused(claim("next", "002", &proof), "no active consent")?;
+    act("join", "next", &join)?;
+    that(claim("next", "002", &proof)?.contains("balance 0.05"), "the second proof is paid from fees")?;
+    let last = act("leave", "next", &[])?;
+    that(last.at("supply")? == last.at("cap")? && me(&last, "balance")? == n(50), "supply reached its cap")?;
+    that(last.at("pool_reserved")? == &n(0) && last.at("commons")? == &n(0), "nothing stays reserved")?;
+    let mirror = d.join("mirror");
+    node::mirror(Path::new(&mine), &mirror, last.u64("height")?, last.str("head")?, &[home.clone()])?;
+    for x in nodes { x.stop(); }
+
+    let next = address_of(&d.join("next"))?;
+    let book = Commons::read(&mirror, None, Some(&next), None)?;
+    let r = book.report()?;
+    for (field, value) in [("proof_base", 10_000), ("research_paid", 50), ("fees", 500), ("providers", 450), ("verified_proofs", 2)].iter() { that(r.at(field)? == &n(*value), field)?; }
+    that(r.at("participant")?.at("balance")? == &n(50) && r.at("head")? == last.at("head")?, "the copy matches")?;
+    let page = d.join("board.html");
+    book.page(&page)?;
+    let html = read_text(&page)?;
+    that(html.contains("지급 완료 · 0.05") && html.contains("신규 발행 0 · 이용료 0.05"), "the page shows the payment")?;
+    if let Some(out) = keep { // only the copy without keys leaves the temporary folder
+        std::fs::rename(&page, mirror.join("index.html"))?;
+        book.export(&mirror.join("proofs.jsonl"))?;
+        write(&mirror.join("summary.json"), &r)?;
+        copy(&mirror, out)?;
+    }
+    that(Chain::open(&mirror, false)?.head == last.str("head")?, "the copy reopens")
+}

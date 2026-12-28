@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+// Local preflight for a validator handoff. Does not vote or change consensus.
+// Operator and machine groups are declarations made by participants. Signatures bind readiness to a specific plan.
+// They do not establish independent ownership.
+use crate::base::*;
+use crate::chain::Chain;
+use crate::json::{self, arr, n, obj, s, strs, J};
+use crate::lean;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+pub fn checkpoint(c: &Chain) -> J {
+    let tasks = obj(c.tasks.iter().map(|(k, t)| (k.as_str(), s(&t.digest))).collect());
+    obj(vec![("network", s(&c.id)), ("height", n(c.height)), ("head", s(&c.head)), ("council", n(c.council + 1)), ("lean", s(lean::VERSION)), ("tasks", s(&digest("task-set", &tasks)))])
+}
+pub fn draft(c: &Chain) -> J {
+    let seats = c.validators.iter().map(|a| obj(vec![("address", s(a)), ("operator", J::Null), ("machine", J::Null)])).collect();
+    obj(vec![("checkpoint", checkpoint(c)), ("seats", arr(seats))])
+}
+/// No private group labels in the on-chain statement.
+pub fn transition(c: &Chain, validators: &J, plan: &str) -> J {
+    obj(vec![("chain", s(&c.id)), ("council", n(c.council + 1)), ("plan", s(plan)), ("previous", s(&c.head)), ("roster", s(&digest("roster", validators)))])
+}
+
+/// How many seats remain without the largest group; None when a label is missing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group { pub groups: u64, pub largest: u64, pub remaining: u64, pub unassigned: u64, pub alone: bool, pub halt: bool }
+fn dependency(labels: &[Option<String>], quorum: u64) -> Group {
+    let mut count: BTreeMap<&String, u64> = BTreeMap::new();
+    for l in labels { if let Some(l) = l { *count.entry(l).or_insert(0) += 1; } }
+    let unassigned = labels.iter().filter(|l| l.is_none()).count() as u64;
+    let largest = count.values().copied().max().unwrap_or(0);
+    let remaining = labels.len() as u64 - largest;
+    Group { groups: count.len() as u64, largest, remaining, unassigned, alone: largest >= quorum, halt: remaining < quorum }
+}
+impl Group {
+    fn view(&self) -> J {
+        if self.unassigned > 0 { return obj(vec![("known", J::Bool(false)), ("unassigned", n(self.unassigned))]); }
+        obj(vec![("known", J::Bool(true)), ("groups", n(self.groups)), ("largest", n(self.largest)), ("remaining", n(self.remaining)),
+                 ("can_finalize_alone", J::Bool(self.alone)), ("can_halt_alone", J::Bool(self.halt))])
+    }
+}
+
+/// The device and operator labels stay off the public ledger.
+pub struct Plan { pub addresses: Vec<String>, pub quorum: u64, pub operator: Group, pub machine: Group, pub body: J, pub checkpoint: J }
+
+fn label(seat: &J, field: &str) -> R<Option<String>> {
+    match seat.at(field)? {
+        J::Null => Ok(None),
+        J::Str(t) if !t.is_empty() && t.len() <= 32 && t.as_bytes()[0].is_ascii_lowercase() && t.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') => Ok(Some(t.clone())),
+        _ => no("use short anonymous lowercase labels, or null if unknown"),
+    }
+}
+
+impl Plan {
+    pub fn new(c: &Chain, plan: &J) -> R<Plan> {
+        need(c.lean && c.bits > 0, "use a fully rechecked P2P ledger")?;
+        exact(plan, "checkpoint seats", "handoff plan")?;
+        need(plan.at("checkpoint")? == &checkpoint(c), "different ledger, checkpoint, council, Lean or tasks: refresh the plan")?;
+        let seats = plan.at("seats")?.as_arr().cloned().unwrap_or_default();
+        need(!seats.is_empty() && seats.len() <= 100, "bad seat list")?;
+        let (mut operators, mut machines, mut list) = (Vec::new(), Vec::new(), Vec::new());
+        for seat in &seats {
+            exact(seat, "address operator machine", "seat")?;
+            operators.push(label(seat, "operator")?);
+            machines.push(label(seat, "machine")?);
+            list.push(seat.at("address")?.clone());
+        }
+        let list = arr(list);
+        let mut proposal = c.clone();
+        proposal.appoint(&list)?; // reuses the ledger's uniqueness, size and quorum rules
+        let id = digest("handoff-plan", plan);
+        let body = if c.board.is_some() { transition(c, &list, &id) } else { obj(vec![("chain", s(&c.id)), ("plan", s(&id))]) };
+        Ok(Plan { quorum: proposal.quorum, operator: dependency(&operators, proposal.quorum), machine: dependency(&machines, proposal.quorum),
+                  addresses: proposal.validators, body: body.with(vec![("kind", s("handoff-ready"))]), checkpoint: plan.at("checkpoint")?.clone() })
+    }
+    pub fn id(&self) -> String { self.body.get("plan").and_then(|p| p.as_str()).unwrap_or("").to_string() }
+    pub fn risks(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, g) in [("operator", &self.operator), ("machine", &self.machine)] {
+            if g.unassigned > 0 { out.push(format!("{}_unknown", name)); } else if g.alone || g.halt { out.push(format!("{}_concentration", name)); }
+        }
+        out
+    }
+    pub fn ready(&self, key: &Path) -> R<J> {
+        need(self.risks().is_empty(), "resolve unknown or concentrated groups first")?;
+        need(self.addresses.contains(&address_of(key)?), "not a proposed validator")?;
+        lean::self_test()?; // even a checkpoint without proofs must be usable locally
+        sign(self.body.clone(), key)
+    }
+    /// The report and the reasons to hold.
+    pub fn check(&self, packets: &[J]) -> R<(J, Vec<String>)> {
+        let mut signed = BTreeSet::new();
+        for p in packets {
+            let who = signer(p)?;
+            need(self.addresses.contains(&who) && p.get("body") == Some(&self.body), "readiness does not match proposed seats and plan")?;
+            need(signed.insert(who), "duplicate readiness signature")?;
+        }
+        let missing: Vec<String> = self.addresses.iter().filter(|a| !signed.contains(*a)).cloned().collect();
+        let mut holds = self.risks();
+        if !missing.is_empty() { holds.push(String::from("missing_readiness")); }
+        let report = obj(vec![("checkpoint", self.checkpoint.clone()), ("plan", s(&self.id())), ("seats", n(self.addresses.len() as u64)), ("quorum", n(self.quorum)),
+            ("declared_groups", obj(vec![("operator", self.operator.view()), ("machine", self.machine.view())])), ("independent_ownership_verified", J::Bool(false)),
+            ("missing", strs(&missing)), ("holds", strs(&holds)), ("status", s(if holds.is_empty() { "PREFLIGHT_OK" } else { "HOLD" }))]);
+        Ok((report, holds))
+    }
+    pub fn checked_addresses(&self, packets: &[J]) -> R<J> {
+        let (_, holds) = self.check(packets)?;
+        if !holds.is_empty() { return Err(E::Refused(format!("handoff on hold: {}", holds.join(", ")))); }
+        Ok(strs(&self.addresses))
+    }
+}
+pub fn write_plain(path: &str, body: &J) -> R<()> { write_new(Path::new(path), &format!("{}\n", json::pretty(body, 2)), 0o644) }

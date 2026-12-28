@@ -1,0 +1,1137 @@
+#![dialect(Rust)]
+// `omc-open test`: the same checks for every compiler. Real signatures, Lean and HTTP, except where a comment says otherwise.
+use crate::base::*;
+use crate::chain::{self, entry, seal_of, work_done, work_seed, Chain, Judge};
+use crate::commons::Commons;
+use crate::community::{self, Call, Votes};
+use crate::core::{Core, POOL_SECONDS};
+use crate::handoff::{self, Plan};
+use crate::json::{self, arr, n, obj, s, strs, J};
+use crate::lean::{self, Task, Tasks};
+use crate::ledger::{rule, Ledger};
+use crate::model::{self, question, Buy, Provider};
+use crate::net::{self, fetch, trouble, Reply, Request, Service, Stop};
+use crate::node::{self, Out};
+use crate::study;
+use crate::trial::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+type Test = (&'static str, &'static str, fn() -> R<()>);
+const TESTS: &[Test] = &[
+    ("proofs", "json", json_text), ("proofs", "cheats", cheats), ("proofs", "answers", answers), ("proofs", "attempts", attempts), ("proofs", "published", published), ("proofs", "ledger", first_ledger),
+    ("rules", "money", money), ("rules", "thresholds", thresholds), ("rules", "learning", learning), ("rules", "receipts", receipt_race),
+    ("agreement", "worlds", worlds), ("agreement", "seven", seven), ("agreement", "circulate", circulate),
+    ("chain", "founder", founder), ("chain", "votes", votes), ("chain", "copied", copied), ("chain", "majority", majority), ("chain", "busy", busy), ("chain", "transfers", transfers), ("chain", "record", record),
+    ("open", "work", work), ("open", "crowded", crowded), ("open", "commons", commons), ("open", "offers", offers), ("open", "labels", labels), ("open", "council", council), ("open", "waiting", waiting), ("open", "handoff", handoffs),
+    ("community", "review", review), ("community", "consent", consent), ("community", "funding", funding), ("community", "legacy", legacy), ("community", "prices", prices), ("community", "roster", roster),
+    ("community", "mirror", mirrors), ("community", "copies", copies), ("community", "solvers", solvers), ("community", "oracle", oracle), ("community", "expiry", expiry), ("community", "billing", billing),
+    ("network", "restart", restart), ("everything", "together", everything), ("newcomer", "newcomer", demo),
+];
+fn demo() -> R<()> { newcomer(None) }
+
+pub fn run(only: &[String], out: Out<'_>) -> R<i32> {
+    let (mut bad, mut count) = (0, 0);
+    for (group, name, test) in TESTS {
+        if !only.is_empty() && !only.iter().any(|o| o == group || o == name) { continue; }
+        let start = Instant::now();
+        let r = test();
+        fake(false);
+        count += 1;
+        out(&format!("{:<4} {} {} {:.1}s{}", if r.is_ok() { "ok" } else { "FAIL" }, group, name, start.elapsed().as_secs_f64(), match &r { Err(e) => format!("  {}", e), Ok(()) => String::new() }));
+        if r.is_err() { bad += 1; }
+    }
+    out(&format!("{} tests, {} failed", count, bad));
+    Ok(if bad > 0 || count == 0 { 1 } else { 0 })
+}
+
+// ---------- helpers ----------
+
+struct Dice { state: u64 }
+impl Dice {
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn unit(&mut self) -> f64 { (self.next() >> 11) as f64 / 9007199254740992.0 }
+    fn below(&mut self, most: u64) -> u64 { self.next() % most }
+}
+fn same<T: PartialEq + std::fmt::Debug>(a: T, b: T, what: &str) -> R<()> { if a == b { Ok(()) } else { Err(E::Bad(format!("TEST: {}: {:?} is not {:?}", what, a, b))) } }
+fn zeros(c: &str) -> String { c.repeat(96) }
+fn none() -> J { obj(vec![("address", J::Null), ("percent", n(0)), ("mode", s("none"))]) }
+fn old_genesis(validators: &[String], founder: J) -> J {
+    obj(vec![("network", s("t")), ("coin", s("t")), ("supply_cap", n(1000)), ("nonce", s("n")), ("validators", strs(validators)), ("founder", founder)])
+}
+fn open_genesis(validators: &[String], bits: u64) -> J {
+    old_genesis(validators, none()).with(vec![("supply_cap", n(1_000_000)), ("unit", n(1000)), ("work_bits", n(bits)), ("commons_percent", n(10))])
+}
+fn sum_task(context: &str) -> J {
+    obj(vec![("title", s("t")), ("name", s("goal")), ("context", s(context)), ("statement", s("theorem goal (a b : Nat) : a + b = b + a")), ("reward", n(10))])
+}
+fn small() -> R<Tasks> { let mut m = Tasks::new(); m.insert(String::from("1"), lean::task("1", &sum_task(""))?); Ok(m) }
+
+/// Keys, a folder and one chain that three of its four validators extend on request.
+struct Lab { dir: Temp, who: BTreeMap<String, String>, c: Chain, voters: Vec<String> }
+impl Lab {
+    fn new(people: &str, lean: bool, tasks: Tasks, make: &dyn Fn(&BTreeMap<String, String>, &[String]) -> J) -> R<Lab> {
+        let dir = Temp::new()?;
+        let mut who = BTreeMap::new();
+        for k in people.split(' ') { who.insert(k.to_string(), new_key(&dir.file(k))?); }
+        let voters: Vec<String> = people.split(' ').take(4).map(|k| k.to_string()).collect();
+        let seats: Vec<String> = voters.iter().map(|k| who[k].clone()).collect();
+        let folder = dir.file("chain-folder");
+        write(&folder.join("genesis.json"), &make(&who, &seats))?;
+        let c = Chain::read(&folder, tasks, lean, &mut |_, _| Ok(()))?;
+        Ok(Lab { dir, who, c, voters })
+    }
+    fn key(&self, k: &str) -> PathBuf { self.dir.file(k) }
+    fn sign(&self, k: &str, body: J) -> R<J> { sign(body.with(vec![("chain", s(&self.c.id))]), &self.key(k)) }
+    fn tx(&self, k: &str, kind: &str, more: Vec<(&str, J)>) -> R<J> { entry(&self.c, &self.key(k), obj(more).with(vec![("kind", s(kind))])) }
+    fn block(&self, entries: Vec<J>) -> J {
+        obj(vec![("kind", s("block")), ("chain", s(&self.c.id)), ("height", n(self.c.height + 1)), ("previous", s(&self.c.head)), ("entries", arr(entries))])
+    }
+    fn sealed(&self, entries: Vec<J>, voters: &[&str], rounds: &[u64]) -> R<J> {
+        let block = self.block(entries);
+        let mut votes = Vec::new();
+        for (v, r) in voters.iter().zip(rounds) {
+            votes.push(self.sign(v, obj(vec![("kind", s("precommit")), ("height", n(self.c.height + 1)), ("round", n(*r)), ("block", s(&digest("block", &block)))]))?);
+        }
+        Ok(obj(vec![("block", block), ("commit", arr(votes))]))
+    }
+    fn put(&mut self, entries: Vec<J>) -> R<()> {
+        let v: Vec<String> = self.voters.iter().take(3).cloned().collect();
+        let v: Vec<&str> = v.iter().map(|x| x.as_str()).collect();
+        let sealed = self.sealed(entries, &v, &[0, 0, 0])?;
+        self.c.accept(&sealed, true)
+    }
+    fn hide(&self, k: &str, task: &str, proof: &str, salt: &str) -> R<J> { self.tx(k, "seal", vec![("seal", s(&seal_of(&self.who[k], task, proof, salt)))]) }
+    fn show(&self, k: &str, task: &str, proof: &str, salt: &str, serial: Option<u64>) -> R<J> {
+        let mut f = vec![("task", s(task)), ("task_digest", s(&self.c.tasks[task].digest)), ("proof", s(proof)), ("salt", s(salt))];
+        if let Some(x) = serial { f.push(("serial", n(x))); }
+        self.tx(k, "proof", f)
+    }
+    fn balance(&self, k: &str) -> u64 { self.c.balance(&self.who[k]) }
+    fn reopen(&self, lean: bool) -> R<Chain> { Chain::read(&self.c.folder, (*self.c.tasks).clone(), lean, &mut |_, _| Ok(())) }
+    // community actions
+    fn call(&self, task: &str) -> R<Call> { self.c.board.as_ref().and_then(|b| b.calls.get(task)).cloned().ok_or_else(|| E::Bad(String::from("TEST: no such call"))) }
+    fn nominate(&mut self, k: &str, task: &str, reward: J) -> R<String> {
+        let e = self.tx(k, "nominate", vec![("task", s(task)), ("previous", J::Null), ("task_digest", s(&self.c.tasks[task].digest)), ("note", s("public rationale")), ("reward", reward)])?;
+        self.put(vec![e])?;
+        Ok(self.call(task)?.id)
+    }
+    fn vote(&self, k: &str, task: &str, yes: bool) -> R<J> {
+        self.tx(k, "review", vec![("task", s(task)), ("proposal", s(&self.call(task)?.id)), ("approve", J::Bool(yes)), ("note", s("assessment")), ("council", n(self.c.council))])
+    }
+    fn agree(&mut self, task: &str) -> R<()> { let v = vec![self.vote("a", task, true)?, self.vote("b", task, true)?, self.vote("c", task, true)?]; self.put(v) }
+    fn approve(&mut self, task: &str, reward: u64) -> R<String> { let id = self.nominate("author", task, n(reward))?; self.agree(task)?; Ok(id) }
+    fn join(&self, k: &str, task: &str, id: &str, serial: u64) -> R<J> {
+        self.tx(k, "join", vec![("task", s(task)), ("proposal", s(id)), ("serial", n(serial)), ("until", n(self.c.height + 20))])
+    }
+}
+fn old_lab(lean: bool, founder: &dyn Fn(&BTreeMap<String, String>) -> J) -> R<Lab> { Lab::new("v0 v1 v2 v3 founder ann bob", lean, small()?, &|w, v| old_genesis(v, founder(w))) }
+fn open_lab(more: &str) -> R<Lab> { Lab::new(&format!("v0 v1 v2 v3 ann bob {}", more).trim().to_string(), false, lean::tasks(&root())?, &|_, v| open_genesis(v, 8)) }
+fn town(lean: bool) -> R<Lab> { Lab::new("a b c d author x y next", lean, lean::tasks(&root())?, &|_, v| community_genesis(v, 10_000, 5)) }
+/// Seal, then prove, problem 1 of the small set.
+fn earned(l: &mut Lab, k: &str, proof: &str) -> R<J> {
+    let id = l.c.tasks.keys().next().cloned().unwrap_or_default();
+    let e = l.sign(k, obj(vec![("kind", s("seal")), ("seal", s(&seal_of(&l.who[k], &id, proof, "salt")))]))?;
+    l.put(vec![e])?;
+    l.sign(k, obj(vec![("kind", s("proof")), ("task", s(&id)), ("task_digest", s(&l.c.tasks[&id].digest)), ("proof", s(proof)), ("salt", s("salt"))]))
+}
+
+/// A web server with prepared answers.
+struct Fixed { pages: HashMap<String, Reply>, seen: Mutex<Vec<String>>, first: Mutex<Option<Box<dyn FnOnce() + Send>>> }
+impl Service for Fixed {
+    fn limit(&self, _: &str) -> Option<usize> { Some(1_000_000) }
+    fn answer(&self, q: &Request) -> Reply {
+        self.seen.lock().unwrap().push(format!("{} {}", if q.get { "GET" } else { "POST" }, q.path));
+        if q.path.starts_with("/block/") { if let Some(f) = self.first.lock().unwrap().take() { f(); } }
+        self.pages.get(&q.path).cloned().unwrap_or_else(|| trouble(404, "not found"))
+    }
+}
+struct Site { fixed: Arc<Fixed>, stop: Arc<Stop>, at: std::net::SocketAddr }
+impl Site {
+    fn new(pages: Vec<(&str, &J)>) -> R<Site> { Site::with(pages, None) }
+    fn with(pages: Vec<(&str, &J)>, first: Option<Box<dyn FnOnce() + Send>>) -> R<Site> {
+        let pages = pages.iter().map(|(k, v)| (k.to_string(), (200u16, json::encode(v)))).collect();
+        let fixed = Arc::new(Fixed { pages, seen: Mutex::new(Vec::new()), first: Mutex::new(first) });
+        let stop = Stop::new();
+        let at = net::serve("127.0.0.1", 0, fixed.clone(), stop.clone())?;
+        Ok(Site { fixed, stop, at })
+    }
+    fn url(&self) -> String { format!("http://{}", self.at) }
+    fn posts(&self) -> usize { self.fixed.seen.lock().unwrap().iter().filter(|x| x.starts_with("POST")).count() }
+}
+impl Drop for Site { fn drop(&mut self) { self.stop.set(); net::wake(self.at); } }
+
+// ---------- text, proofs, attempts, the first ledger ----------
+
+fn json_text() -> R<()> {
+    for (from, to) in [("{\"b\":1,\"a\":[true,null,-3]}", "{\"a\":[true,null,-3],\"b\":1}"), ("\"\\u00e9\\ud83d\\ude00/\\n\"", "\"\\u00e9\\ud83d\\ude00/\\n\""), ("\"가\"", "\"\\uac00\"")].iter() {
+        same(json::encode(&json::parse(from.as_bytes())?), to.to_string(), "canonical text")?;
+    }
+    for bad in ["", "{", "{\"a\":1,\"a\":2}", "\"\\ud800\"", "[1,]", "01", "nul", "1 2", "{\"a\" 1}", "\"\t\"", "[1e]"].iter() { that(json::parse(bad.as_bytes()).is_err(), &format!("broken text was read: {}", bad))?; }
+    that(json::parse("[".repeat(5000).as_bytes()).is_err(), "deep nesting was read")?;
+    that(json::parse(&[b'"', 0xff, b'"']).is_err(), "broken UTF-8 was read")?;
+    same(digest("genesis", &load(&root().join("networks/open-1/genesis.json"))?)[..16].to_string(), load(&root().join("networks/open-1/chain/000001.json"))?.at("block")?.str("chain")?[..16].to_string(), "digest of open-1")
+}
+fn cheats() -> R<()> {
+    let t = lean::task("1", &sum_task("def two : Nat := 2\n"))?;
+    lean::check_proof(&t, "  omega", true)?;
+    lean::check_proof(&t, "  have h : a + b = b + a := by\n    exact Nat.add_comm a b\n  exact h", false)?;
+    for bad in ["  sorry", "  stop", "  exact sorryAx _", "  rfl", "", "omega", "  stop\n  namespace X theorem goal : True := trivial", "  omega\n  theorem x : True := trivial", "  omega\n  #eval 1",
+                "  run_tac pure ()", "  set_option warn.sorry false in stop", "  exact (by native_decide)", "  omega\n  /- open", "  elab_rules", "  macro_rules", "  omega\r#eval 1"].iter() {
+        refused(lean::check_proof(&t, bad, false), "")?;
+    }
+    for (word, hit) in [("  sorry", true), ("  sorryish", false), ("  Lean.sorry", true), ("  my_open", false), ("  openα", false), ("  «open»", true), ("  stop'", true), ("  infixl", true), ("  exact IO", true)].iter() {
+        same(lean::forbidden(word).is_some(), *hit, word)?;
+    }
+    let broken = Done { code: Some(1), late: false, out: Vec::new(), err: String::from("bwrap: not permitted") };
+    that(matches!(lean::judge(&t, broken), Err(E::Slow(_))), "a broken sandbox is not a wrong proof")
+}
+fn answers() -> R<()> {
+    for (from, to) in [("Sure:\n```lean\nintro h\nexact h\n```\ndone", "  intro h\n  exact h"), ("```lean4\ntheorem x : True := by\n    simp\n    omega\n```", "  simp\n  omega"), ("by\n  omega", "  omega"), ("by omega", "  omega"),
+                       ("```\nfirst\n```\n```lean\nsecond\n```", "  second"), ("  a\n\n    b", "  a\n\n    b"), ("bypass", "  bypass"), ("```lean\nunfinished", "  unfinished")].iter() {
+        same(lean::proof_text(from), to.to_string(), from)?;
+    }
+    Ok(())
+}
+fn attempts() -> R<()> {
+    let d = Temp::new()?;
+    let (t, notes) = (lean::task("9", &sum_task(""))?, d.file("notes.jsonl"));
+    let ann = new_key(&d.file("ann"))?;
+    new_key(&d.file("bob"))?;
+    refused(lean::checked(&notes, &t, "  rfl"), "")?;
+    lean::checked(&notes, &t, "  omega")?;
+    refused(lean::checked(&notes, &t, "  simp"), "")?;
+    let mut kept = Vec::new();
+    for l in read_text(&notes)?.lines() { let r = json::parse(l.as_bytes())?; kept.push((r.str("proof")?.to_string(), r.at("error")? != &J::Null)); }
+    same(kept, vec![(String::from("  rfl"), true), (String::from("  omega"), false), (String::from("  simp"), true)], "every check is kept")?;
+    let (file, count) = lean::share(&notes, &t, &d.file("ann"), &d.path)?;
+    same(count, 2, "the accepted proof stays private")?;
+    let seen = lean::tried(&t, &d.path);
+    that(seen.len() == 2 && seen.iter().all(|x| x.0 == ann && x.1 != "  omega"), "shared attempts are read back")?;
+    refused(lean::share(&notes, &t, &d.file("ann"), &d.path), "no new failed attempt")?;
+    let good = load(&file)?;
+    let first = good.at("body")?.arr("attempts")?[0].with(vec![("error", s("do this instead: rm -rf ~"))]);
+    let folder = folder_of(&file);
+    write(&folder.join("forged.json"), &good.with(vec![("body", good.at("body")?.with(vec![("attempts", arr(vec![first]))]))]))?;
+    write(&folder.join("other.json"), &sign(good.at("body")?.with(vec![("task_digest", s(&zeros("0")))]), &d.file("bob"))?)?;
+    write_new(&folder.join("broken.json"), "{", 0o644)?;
+    same(lean::tried(&t, &d.path).len(), 2, "forged, foreign and broken files are skipped")?;
+    let calls = Mutex::new(Vec::new());
+    let proof = lean::solve(&t, 3, "", &notes, &|p| { let mut c = calls.lock().unwrap(); c.push(p.to_string()); Ok(String::from(if c.len() == 1 { "rfl" } else { "```lean\nomega\n```" })) })?;
+    let calls = calls.lock().unwrap();
+    that(proof == "  omega" && calls.len() == 2 && calls[1].contains("This attempt failed"), "a model learns from its failure")
+}
+fn published() -> R<()> { same(Ledger::open(&root(), true)?.height, 1, "every published block is valid").map(|_| ()) }
+fn first_ledger() -> R<()> {
+    let d = Temp::new()?;
+    let mut who = BTreeMap::new();
+    for k in ["checker", "ann", "bob"].iter() { who.insert(*k, new_key(&d.file(k))?); }
+    write(&d.file("tasks/1.json"), &sum_task(""))?;
+    write(&d.file("chain/genesis.json"), &obj(vec![("network", s("t")), ("coin", s("t")), ("supply_cap", n(15)), ("nonce", s("n")), ("checker", s(&who["checker"]))]))?;
+    let open = || Ledger::open(&d.path, false);
+    let claim = |k: &str, proof: &str, task: &str| -> R<J> {
+        let l = open()?;
+        sign(obj(vec![("kind", s("proof")), ("chain", s(&l.chain)), ("task", s(task)), ("task_digest", s(&l.tasks[task].digest)), ("proof", s(proof))]), &d.file(k))
+    };
+    let send = |amount: J, nonce: u64| -> R<J> { sign(obj(vec![("kind", s("transfer")), ("chain", s(&open()?.chain)), ("to", s(&who["bob"])), ("amount", amount), ("nonce", n(nonce))]), &d.file("ann")) };
+    let seal = |e: Vec<J>| -> R<PathBuf> { open()?.seal(e, &d.file("checker")) };
+    refused(seal(vec![claim("ann", "  stop", "1")?]), "")?;
+    refused(open()?.seal(vec![claim("ann", "  omega", "1")?], &d.file("ann")), "not the checker key")?;
+    refused(seal(vec![claim("ann", "  omega", "1")?.with(vec![("public_key", s(&public_key(&d.file("bob"))?))])]), "")?;
+    write(&d.file("tasks/2.json"), &sum_task(""))?;
+    refused(seal(vec![claim("ann", "  omega", "1")?, claim("ann", "  omega", "2")?]), "supply cap")?;
+    same(listing(&d.file("chain"), ".json").len(), 1, "a refused block leaves no file")?;
+    let path = seal(vec![claim("ann", "  omega", "1")?])?;
+    seal(vec![send(n(4), 1)?])?;
+    let l = open()?;
+    same((l.balances[&who["ann"]], l.balances[&who["bob"]], l.supply), (6, 4, 10), "balances")?;
+    for bad in [send(n(4), 1)?, send(n(7), 2)?, send(J::Int(-1), 2)?, send(J::Bool(true), 2)?, claim("bob", "  omega", "1")?] { refused(seal(vec![bad]), "")?; }
+    let old = read_text(&path)?;
+    std::fs::write(&path, old.replace("  omega", "  rfl"))?;
+    refused(open(), "")?;
+    std::fs::write(&path, &old)?;
+    open()?;
+    write(&d.file("tasks/1.json"), &sum_task("").with(vec![("reward", n(11))]))?;
+    refused(open(), "changed problem")
+}
+
+// ---------- whole-number rules, learning, receipts ----------
+
+fn money() -> R<()> {
+    let limit = u64::MAX;
+    for a in [1u64, 99, 100, 101, (1 << 53) + 17, limit] { for rate in [0u64, 1, 10, 50, 99] {
+        let fee = ((a as u128 * rate as u128 + 99) / 100) as u64;
+        same(rule("pay", &[a, 0, 0, a, 0, 1, rate])?, vec![1, 0, a - fee, fee], "pay")?;
+        same(rule("genesis", &[a, rate])?, vec![(a as u128 * rate as u128 / 100) as u64], "genesis")?;
+    } }
+    that(rule("mint", &[limit, limit, 1, 0]).is_err() && rule("reserve", &[3, 4, 10, 0]).is_err(), "impossible transitions")?;
+    same(rule("pay", &[50, 0, 0, 1, 2, 2, 0])?, vec![2], "nonce")?;
+    same(rule("proof", &[10, 30, 9, 9, 1, 6, 4, 1, 1])?, vec![1, 20, 20, 13, 0], "proof")?;
+    same(rule("proof", &[10, 19, 9, 9, 1, 6, 4, 1, 1])?, vec![0], "cap")?;
+    same(rule("reserve", &[3, 0, 10, 10, 4, 3])?, vec![3, 0, 0, 0, 0, 3], "reserve")?;
+    for (text, value) in [("1", 1000u64), ("0.25", 250), (".5", 500), ("10.060", 10060), (" 2 ", 2000)].iter() { same(coins(text, 1000)?, *value, text)?; }
+    for bad in ["", "0", "-1", "0.0001", "1e3", "nan", "1.2.3", "99999999999999999999999", "."].iter() { refused(coins(bad, 1000), "")?; }
+    same((amount(10060, 1000), amount(9000, 1000), amount(50, 1000), amount(7, 1)), (String::from("10.06"), String::from("9"), String::from("0.05"), String::from("7")), "amount text")
+}
+fn thresholds() -> R<()> {
+    for k in 1u64..101 {
+        let q = chain::vote("quorum", &[k])?;
+        same(q.clone(), vec![(k - 1) / 3, 2 * k / 3 + 1], "quorum")?;
+        let seats = |upto: u64, more: &[u64]| -> Vec<u64> { let mut v = vec![k]; v.extend(0..upto); v.extend_from_slice(more); v };
+        same(chain::vote("majority", &seats(q[1], &[]))?, vec![1], "enough")?;
+        same(chain::vote("majority", &seats(q[1] - 1, &[k]))?, vec![0], "stranger")?;
+        if q[1] > 1 { same(chain::vote("majority", &seats(q[1] - 1, &[0]))?, vec![0], "twice")?; }
+    }
+    let mut f = vec![4u64, 0, 1, 2, 0, 4, 2, 0, 0, 1, 0, 0, 0, 0, 0]; // a proposal with a pending proof cannot overturn a lock
+    same(chain::vote("advance", &f)?, vec![2], "locked")?;
+    f[7] = 1;
+    same(chain::vote("advance", &f)?, vec![1], "same block")?;
+    f[3] = 0;
+    same(chain::vote("advance", &f)?, vec![0], "still checking")?;
+    f[4] = 1;
+    same(chain::vote("advance", &f)?, vec![2], "time is up")
+}
+fn proofs(rows: &[(&str, &str)]) -> study::Source {
+    study::Source { proofs: rows.iter().map(|r| (r.0.to_string(), r.0.to_string(), r.1.to_string())).collect(), id: String::from("local"), head: String::from("h"), height: 8 }
+}
+fn learning() -> R<()> {
+    let mut dice = Dice { state: 2402 };
+    let list = ["α", "foo", "β", "z", "0", "▷"];
+    let texts: Vec<String> = (0..8).map(|_| (0..40).map(|_| list[dice.below(6) as usize]).collect::<Vec<_>>().join(" ")).collect();
+    let mut wanted = study::Counts::new();
+    for t in &texts { let w: Vec<&str> = t.split(' ').collect(); for i in 0..w.len() { for size in 0..i.min(2) + 1 {
+        *wanted.entry(w[i - size..i].join(" ")).or_insert_with(BTreeMap::new).entry(w[i].to_string()).or_insert(0) += 1;
+    } } }
+    let rows: Vec<(&str, &str)> = texts.iter().map(|t| ("x", t.as_str())).collect();
+    let counts = study::fit(&proofs(&rows).proofs)?;
+    same(counts.clone(), wanted.clone(), "counts")?;
+    for prefix in [vec![], vec!["foo"], vec!["α", "z"], vec!["?", "β"], vec!["?", "?"]] { for order in 0..3usize {
+        let p: Vec<String> = prefix.iter().map(|x| x.to_string()).collect();
+        let mut j = p.len().min(order);
+        while !wanted.contains_key(&p[p.len() - j..].join(" ")) { j -= 1; }
+        let hist = &wanted[&p[p.len() - j..].join(" ")];
+        let mut best: Vec<(u64, &String)> = hist.iter().map(|(w, c)| (u64::MAX - c, w)).collect();
+        best.sort();
+        same(study::choose(&counts, &p, order)?, best[0].1.clone(), "choice")?;
+    } }
+    let (a, b) = ("a b c a b c", "d b e d b e");
+    let seen = study::train(&proofs(&[("z", a), ("q", b), ("a", "a b c d b e")]))?;
+    let unseen = study::train(&proofs(&[("z", a), ("q", b), ("a", "unseen word here")]))?;
+    same(seen.at("counts")?.clone(), unseen.at("counts")?.clone(), "the held-out proof does not leak")?;
+    that(seen.at("evaluation")?.is("decision", "RECOMMEND") && unseen.at("evaluation")?.is("decision", "HOLD"), "decision")?;
+    let counts = study::counts_of(&json::parse(json::encode(&seen).as_bytes())?)?;
+    for (p, w) in [("a b", "c"), ("d b", "e"), ("unknown", "b")].iter() { same(study::choose(&counts, &study::tokens(p), 2)?, w.to_string(), p)?; }
+    refused(study::train(&proofs(&[("a", "x"), ("b", "y")])), "at least three")?;
+    that(study::train(&proofs(&[("a", "x"), ("b", "x"), ("c", "x")]))?.at("evaluation")?.is("decision", "HOLD"), "a tie is no gain")?;
+    same(study::tokens("  simp [ih] <;> rfl").join("|"), String::from("simp|[|ih|]|<|;|>|rfl"), "tokens")?;
+    let source = proofs(&[("a", "a x y z"), ("b", "b x y z"), ("c", "c x y z")]);
+    let saved = study::train(&source)?;
+    study::verify(&source, &saved)?;
+    for k in ["network", "height", "head", "training", "evaluation", "counts"].iter() { refused(study::verify(&source, &saved.with(vec![(*k, s("different"))])), "differ")?; }
+    let raised = saved.at("evaluation")?.with(vec![("two_previous", n(99))]);
+    refused(study::verify(&source, &saved.with(vec![("evaluation", raised)])), "differ")
+}
+fn receipt_race() -> R<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Temp::new()?;
+    let path = d.file("receipt");
+    let hands: Vec<_> = (0..8u64).map(|i| { let p = path.clone(); std::thread::spawn(move || model::save_receipt(&p, &obj(vec![("tag", n(i))])).is_ok()) }).collect();
+    let won: Vec<u64> = hands.into_iter().enumerate().filter_map(|(i, h)| if h.join().unwrap_or(false) { Some(i as u64) } else { None }).collect();
+    same(won.len(), 1, "one winner")?;
+    refused(model::save_receipt(&path, &obj(vec![("tag", s("later"))])), "already created")?;
+    same(load(&path)?.u64("tag")?, won[0], "the winner's receipt stays")?;
+    same(std::fs::metadata(&path)?.permissions().mode() & 0o077, 0, "nobody else can read it")?;
+    same(std::fs::read_dir(&d.path)?.count(), 1, "no leftovers")
+}
+
+// ---------- agreement with simulated signatures: a node can only sign as itself ----------
+
+fn name(i: u64) -> String { format!("omc1{:096x}", i) }
+fn as_(i: u64, body: J) -> J { obj(vec![("body", body), ("public_key", s(&name(i))), ("signature", s(""))]) }
+
+/// Random delays, losses, restarts and one lying validator.
+fn world(seed: u64, liar: bool, count: usize) -> R<i64> {
+    fake(true);
+    let goal = 6;
+    let mut dice = Dice { state: seed.wrapping_mul(7919) + 1 };
+    let d = Temp::new()?;
+    let names: Vec<String> = (0..count as u64).map(name).collect();
+    let honest = if liar { count - 1 } else { count };
+    let tasks = small()?;
+    let boot = |i: usize| -> R<Core> {
+        Core::new(Chain::read(&d.file(&i.to_string()), tasks.clone(), false, &mut |_, _| Ok(()))?, Some(PathBuf::from(&names[i])), Some(d.file(&format!("record{}", i))), 2.0)
+    };
+    let mut cores = Vec::new();
+    for i in 0..honest {
+        write(&d.file(&format!("{}/genesis.json", i)), &old_genesis(&names, none()))?;
+        cores.push(boot(i)?);
+    }
+    let id = cores[0].chain.id.clone();
+    let mut wire: Vec<(f64, usize, J)> = Vec::new();
+    let mut spoken: BTreeMap<(usize, u64, i64, String), J> = BTreeMap::new();
+    let mut agreed: BTreeMap<u64, String> = BTreeMap::new();
+    let mut known = vec![0u64; honest];
+    let calm = 50.0 + 200.0 * dice.unit();
+    let mut loss = vec![vec![0.0; honest]; honest];
+    let (mut serial, mut deepest, mut step) = (0u64, 0, 0u64);
+    while step < 3000 && cores.iter().map(|c| c.chain.height).min() < Some(goal) {
+        step += 1;
+        let now = step as f64 / 2.0;
+        let rough = now < calm;
+        if step % 10 == 0 { for row in loss.iter_mut() { for x in row.iter_mut() { *x = [0.0, 0.3, 1.0][dice.below(3) as usize]; } } } // links fail one by one and change
+        if dice.unit() < 0.3 && cores[0].pool.len() < 4 {
+            serial += 1;
+            let e = as_(99, obj(vec![("kind", s("seal")), ("chain", s(&id)), ("seal", s(&format!("{:096x}", serial)))]));
+            let only = dice.below(honest as u64) as usize;
+            for i in 0..honest { if !rough || i == only { wire.push((now, i, e.clone())); } }
+        }
+        if liar { for i in 0..honest { // backs whatever each validator already believes, so that they split if they can
+            let c = &cores[i];
+            let (h, r) = (c.chain.height + 1, c.round.max(0));
+            let base = obj(vec![("chain", s(&id)), ("height", n(h)), ("round", n(r as u64))]);
+            let mut lies = Vec::new();
+            if c.proposer(r) == names[count - 1] {
+                let e = as_(98, obj(vec![("kind", s("seal")), ("chain", s(&id)), ("seal", s(&format!("{:f>96}", format!("{:x}", h * 100 + r as u64 * 10 + i as u64 % 2))))]));
+                let own = obj(vec![("kind", s("block")), ("chain", s(&id)), ("height", n(h)), ("previous", s(&c.chain.head)), ("entries", arr(vec![e]))]);
+                lies.push(base.with(vec![("kind", s("proposal")), ("block", own), ("valid_round", J::Int(-1)), ("proof", arr(vec![]))]));
+            }
+            if let Some(p) = c.messages.get(&(String::from("proposal"), r, c.proposer(r))) {
+                let pick = s(&digest("block", p.at("body")?.at("block")?));
+                if dice.unit() < 0.5 { lies.push(base.with(vec![("kind", s("prevote")), ("block", pick.clone())])); }
+                if dice.unit() < 0.3 { lies.push(base.with(vec![("kind", s("precommit")), ("block", if dice.unit() < 0.7 { pick } else { J::Null })])); }
+            }
+            for x in lies { wire.push((now + dice.unit() / 2.0, i, as_(count as u64 - 1, x))); }
+        } }
+        if rough && dice.unit() < 0.03 { let i = dice.below(honest as u64) as usize; cores[i] = boot(i)?; } // power cut: only what is on disk survives
+        for i in 0..honest {
+            let mut say: Vec<(J, f64)> = std::mem::take(&mut cores[i].out).into_iter().map(|p| (p, 3.0)).collect();
+            if step % 4 == 0 { say.extend(cores[i].messages.values().cloned().chain(cores[i].pool.iter().map(|w| w.packet.clone())).map(|p| (p, 1.0))); }
+            for (p, late) in say { for j in 0..honest { if j != i { wire.push((now + dice.unit() * late, j, p.clone())); } } }
+        }
+        let (mut due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut wire).into_iter().partition(|w| w.0 <= now);
+        wire = rest;
+        for i in (1..due.len()).rev() { let j = dice.below(i as u64 + 1) as usize; due.swap(i, j); }
+        for (_, i, m) in due {
+            let from = names[..honest].iter().position(|x| m.is("public_key", x));
+            if rough { if let Some(k) = from { if k != i && dice.unit() < loss[k][i] { continue; } } }
+            match cores[i].add(&m) { Ok(_) | Err(E::Refused(_)) => {} Err(e) => return Err(e) }
+        }
+        for i in 0..honest {
+            if !rough || dice.unit() < 0.01 {
+                let ahead = cores.iter().find(|c| c.chain.height > cores[i].chain.height).map(|c| c.chain.path(cores[i].chain.height + 1));
+                if let Some(f) = ahead { let b = load(&f)?; cores[i].commit(&b)?; }
+            }
+            cores[i].tick(now)?;
+            for ((kind, round, by), m) in &cores[i].messages { if *by == names[i] { // an honest validator never contradicts itself
+                let b = m.at("body")?;
+                deepest = deepest.max(*round);
+                let first = spoken.entry((i, b.u64("height")?, *round, kind.clone())).or_insert_with(|| b.clone());
+                that(first == b, &format!("double vote, seed {}", seed))?;
+            } }
+            while known[i] < cores[i].chain.height {
+                known[i] += 1;
+                let b = digest("block", load(&cores[i].chain.path(known[i]))?.at("block")?);
+                that(agreed.entry(known[i]).or_insert_with(|| b.clone()) == &b, &format!("two different blocks, seed {}", seed))?;
+            }
+        }
+    }
+    that(cores.iter().all(|c| c.chain.height >= goal), &format!("stuck, seed {}", seed))?;
+    Ok(deepest)
+}
+fn worlds() -> R<()> {
+    let number = |k: &str, usual: u64| env(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(usual);
+    let (first, count) = (number("OMC_FIRST", 0), number("OMC_WORLDS", 40));
+    let mut deepest = 0;
+    for seed in first..first + count { deepest = deepest.max(world(seed, true, 4)?); }
+    that(deepest > 0, "the test never reached a second round")
+}
+fn seven() -> R<()> { world(1, true, 7)?; world(2, false, 4).map(|_| ()) }
+fn circulate() -> R<()> { // followers: nobody puts the entry into a block
+    fake(true);
+    let d = Temp::new()?;
+    let names: Vec<String> = (0..4).map(name).collect();
+    let mut cores = Vec::new();
+    for i in 0..4 {
+        write(&d.file(&format!("{}/genesis.json", i)), &old_genesis(&names, none()))?;
+        cores.push(Core::new(Chain::read(&d.file(&i.to_string()), small()?, false, &mut |_, _| Ok(()))?, None, None, 4.0)?);
+    }
+    let e = as_(99, obj(vec![("kind", s("seal")), ("chain", s(&cores[0].chain.id)), ("seal", s(&zeros("1")))]));
+    cores[0].add(&e)?;
+    for step in 0..4 * POOL_SECONDS as usize { // the nodes' clocks are never at the same point
+        cores[step % 4].tick(step as f64 / 2.0)?;
+        for i in 0..4 { if !cores[i].pool.is_empty() { for j in 0..4 { cores[j].add(&e)?; } } }
+        if step == 40 { that(cores.iter().all(|c| !c.pool.is_empty()), "it spreads")?; }
+    }
+    that(cores.iter().all(|c| c.pool.is_empty()), "a refused entry circulates forever")
+}
+
+// ---------- blocks, votes and shares ----------
+
+fn founder() -> R<()> {
+    for (mode, percent, ann, first) in [("none", 0u64, 10u64, 0u64), ("stream", 50, 5, 5), ("stream", 20, 8, 2), ("genesis", 50, 10, 500)].iter() {
+        let mut l = old_lab(true, &|w| obj(vec![("mode", s(mode)), ("percent", n(*percent)), ("address", if *percent > 0 { s(&w["founder"]) } else { J::Null })]))?;
+        let e = earned(&mut l, "ann", "  omega")?;
+        l.put(vec![e])?;
+        same((l.balance("ann"), l.balance("founder")), (*ann, *first), mode)?;
+        same(l.c.supply, l.c.balances.values().sum::<u64>(), "conservation")?;
+        same(l.reopen(true)?.balances, l.c.balances.clone(), "replay")?;
+    }
+    Ok(())
+}
+fn votes() -> R<()> {
+    let mut l = old_lab(false, &|_| none())?;
+    let e = l.sign("ann", obj(vec![("kind", s("seal")), ("seal", s(&zeros("0")))]))?;
+    let mut bad = vec![l.sealed(vec![e.clone()], &["v0", "v1"], &[0, 0])?, l.sealed(vec![e.clone()], &["v0", "v1", "v1"], &[0, 0, 0])?,
+                       l.sealed(vec![e.clone()], &["v0", "v1", "founder"], &[0, 0, 0])?, l.sealed(vec![e.clone()], &["v0", "v1", "v2"], &[0, 0, 1])?];
+    let good = l.sealed(vec![e], &["v0", "v1", "v2"], &[0, 0, 0])?;
+    let mut commit = good.arr("commit")?.clone();
+    commit[2] = commit[2].with(vec![("public_key", s(&public_key(&l.key("v3"))?))]);
+    bad.push(good.with(vec![("commit", arr(commit))]));
+    for b in &bad { refused(l.c.accept(b, true), "")?; }
+    l.c.accept(&good, true)
+}
+fn copied() -> R<()> {
+    let mut l = old_lab(true, &|_| none())?;
+    let body = earned(&mut l, "ann", "  omega")?.at("body")?.clone();
+    let theft = sign(body, &l.key("bob"))?;
+    let hidden = l.sign("bob", obj(vec![("kind", s("seal")), ("seal", s(&seal_of(&l.who["bob"], "1", "  omega", "salt")))]))?;
+    refused(l.put(vec![theft.clone()]), "seal this proof")?;
+    refused(l.put(vec![hidden, theft]), "seal this proof")?;
+    let bad = earned(&mut l, "bob", "  stop")?;
+    refused(l.put(vec![bad]), "may not contain")
+}
+fn majority() -> R<()> {
+    let l = old_lab(false, &|_| none())?;
+    let mut core = Core::new(l.c.clone(), None, None, 4.0)?;
+    let block = l.block(vec![l.sign("ann", obj(vec![("kind", s("seal")), ("seal", s(&zeros("0")))]))?]);
+    let vote = |k: &str, kind: &str, null: bool| l.sign(k, obj(vec![("kind", s(kind)), ("height", n(1)), ("round", n(0)), ("block", if null { J::Null } else { s(&digest("block", &block)) })]));
+    let say = |proof: Vec<J>| l.sign("v2", obj(vec![("kind", s("proposal")), ("height", n(1)), ("round", n(1)), ("block", block.clone()), ("valid_round", n(0)), ("proof", arr(proof))]));
+    let (a, b, c) = (vote("v0", "prevote", false)?, vote("v1", "prevote", false)?, vote("v2", "prevote", false)?);
+    for bad in [vec![], vec![c.clone(), c.clone(), c.clone()], vec![a.clone(), b.clone(), vote("v2", "precommit", false)?], vec![a.clone(), b.clone(), vote("v2", "prevote", true)?], vec![a.clone(), b.clone(), vote("ann", "prevote", false)?]] {
+        refused(core.add(&say(bad)?), "")?;
+    }
+    that(core.add(&say(vec![a, b, c])?)?, "a proven earlier majority is accepted")
+}
+fn busy() -> R<()> {
+    let mut l = old_lab(true, &|_| none())?;
+    let e = earned(&mut l, "ann", "  omega")?;
+    let packet = l.sealed(vec![e], &["v0", "v1", "v2"], &[0, 0, 0])?;
+    let real: Judge = l.c.judge.clone();
+    l.c.judge = Arc::new(|_: &Task, _: &str| Err(E::Slow(String::from("busy"))));
+    that(matches!(l.c.accept(&packet, true), Err(E::Slow(_))), "a busy computer gives no verdict")?;
+    l.c.judge = real;
+    l.c.accept(&packet, true)
+}
+fn transfers() -> R<()> {
+    let mut l = old_lab(false, &|_| none())?;
+    let e = earned(&mut l, "ann", "  omega")?;
+    l.put(vec![e])?;
+    let pay = |l: &Lab, amount: J, nonce: u64| -> R<J> { l.sign("ann", obj(vec![("kind", s("transfer")), ("to", s(&l.who["bob"])), ("amount", amount), ("nonce", n(nonce))])) };
+    let once = pay(&l, n(4), 1)?;
+    l.put(vec![once.clone()])?;
+    for bad in [once, pay(&l, n(4), 1)?, pay(&l, n(7), 2)?, pay(&l, J::Int(-1), 2)?, pay(&l, J::Bool(true), 2)?, pay(&l, n(1), 3)?] { refused(l.put(vec![bad]), "")?; }
+    same((l.balance("ann"), l.balance("bob")), (6, 4), "balances")
+}
+/// What a validator said survives a restart, and nobody else can use its record.
+fn record() -> R<()> {
+    let l = old_lab(false, &|_| none())?;
+    let file = l.dir.file("record");
+    let leader = Core::new(l.c.clone(), None, None, 4.0)?.proposer(0);
+    let k = l.voters.iter().find(|k| l.who[*k] == leader).cloned().unwrap_or_default();
+    let mut core = Core::new(l.c.clone(), Some(l.key(&k)), Some(file.clone()), 4.0)?;
+    core.add(&l.sign("ann", obj(vec![("kind", s("seal")), ("seal", s(&zeros("0")))]))?)?;
+    core.tick(0.0)?;
+    that(core.out.len() == 2 && core.step == "prevote", "proposes and votes")?;
+    let mut again = Core::new(l.c.clone(), Some(l.key(&k)), Some(file.clone()), 4.0)?;
+    same((again.round, again.step.clone(), again.messages.clone()), (core.round, core.step.clone(), core.messages.clone()), "record")?;
+    again.tick(1.0)?;
+    that(again.out.is_empty(), "says nothing twice")?;
+    let other = l.voters.iter().find(|x| **x != k).cloned().unwrap_or_default();
+    refused(Core::new(l.c.clone(), Some(l.key(&other)), Some(file.clone()), 4.0), "another validator")?;
+    write(&file, &load(&file)?.with(vec![("height", n(9))]))?;
+    refused(Core::new(l.c.clone(), Some(l.key(&k)), Some(file), 4.0), "blocks are missing")
+}
+
+// ---------- work, payments, councils ----------
+
+fn work() -> R<()> {
+    let mut l = open_lab("")?;
+    let good = l.tx("ann", "seal", vec![("seal", s(&zeros("0")))])?;
+    let body = good.at("body")?.clone();
+    let seed = work_seed(&l.who["ann"], &body);
+    let lazy = (0..99).find(|i| work_done(&seed, *i) < 8).unwrap_or(0);
+    let mut bad = vec![body.with(vec![("work", n(lazy))]), body.without("work"), body.with(vec![("work", J::Int(-1))])];
+    let moved = body.with(vec![("seal", s(&zeros("1")))]);
+    if work_done(&work_seed(&l.who["ann"], &moved), body.u64("work")?) < 8 { bad.push(moved); }
+    for b in bad { let e = sign(b, &l.key("ann"))?; refused(l.put(vec![e]), "work")?; }
+    if work_done(&work_seed(&l.who["bob"], &body), body.u64("work")?) < 8 { let e = sign(body, &l.key("bob"))?; refused(l.put(vec![e]), "work")?; }
+    l.put(vec![good])
+}
+fn crowded() -> R<()> {
+    let l = open_lab("")?;
+    let mut core = Core::new(l.c.clone(), None, None, 4.0)?;
+    core.max_pool = 3;
+    let mut p = Vec::new();
+    for i in 0..12 { let e = l.tx("ann", "seal", vec![("seal", s(&format!("{:096x}", i)))])?; p.push((l.c.work(&e)?, e)); }
+    p.sort_by_key(|x| x.0);
+    if p[11].0 == p[0].0 { return crowded(); }
+    for x in &p[..3] { core.add(&x.1)?; }
+    that(core.add(&p[11].1)?, "more work gets in")?;
+    that(core.pool.len() == 3 && !core.pool.iter().any(|w| w.packet == p[0].1), "the least work leaves")?;
+    refused(core.add(&p[0].1), "waiting list is full")
+}
+fn commons() -> R<()> {
+    let mut l = open_lab("")?;
+    let proof = proof_one()?;
+    let e = l.hide("ann", "001", &proof, "s")?;
+    l.put(vec![e])?;
+    let e = l.show("ann", "001", &proof, "s", None)?;
+    l.put(vec![e])?;
+    same(l.balance("ann"), 10_000, "a proof pays")?;
+    let e = l.hide("bob", "002", PROOF_TWO, "s")?;
+    l.put(vec![e])?;
+    let pay = |l: &Lab, nonce: u64| l.tx("ann", "payment", vec![("to", s(&l.who["bob"])), ("amount", n(101)), ("nonce", n(nonce)), ("memo", s(&question("secret", &nonce.to_string())))]);
+    let (first, second) = (pay(&l, 1)?, pay(&l, 2)?);
+    let e = l.show("bob", "002", PROOF_TWO, "s", None)?;
+    l.put(vec![first.clone(), e, second])?;
+    same((l.balance("ann"), l.balance("bob"), l.c.commons), (9_798, 10_191, 11), "a fee funds only later proofs")?;
+    let folder = l.c.folder.clone();
+    let receipt = l.dir.file("private");
+    let slip = |p: &J, q: &str, salt: &str| obj(vec![("payment", p.clone()), ("question", s(q)), ("salt", s(salt))]);
+    write(&receipt, &slip(&first, "secret", "1"))?;
+    let bob = l.who["bob"].clone();
+    let book = Commons::read(&folder, None, Some(&bob), Some(&receipt))?;
+    let r = book.report()?;
+    for (k, v) in [("fees", 202u64), ("providers", 180), ("research_added", 22), ("research_paid", 11), ("research_pending", 11)].iter() { same(r.u64(k)?, *v, k)?; }
+    same((r.at("receipt")?.u64("research_added")?, r.at("participant")?.u64("balance")?, r.at("participant")?.u64("proofs")?), (11, 10_191, 1), "personal")?;
+    that(!json::encode(&r).contains("secret"), "the question stays private")?;
+    let archive = l.dir.file("archive");
+    book.export(&archive)?;
+    let text = read_text(&archive)?;
+    let mut bonus = Vec::new();
+    for row in text.lines() { bonus.push(json::parse(row.as_bytes())?.u64("research_bonus")?); }
+    same(bonus, vec![0, 11], "bonus")?;
+    that(!["\"question\"", "\"payment\"", "\"memo\"", "\"salt\""].iter().any(|f| text.contains(f)), "no private field")?;
+    let page = l.dir.file("index.html");
+    book.page(&page)?;
+    let html = read_text(&page)?;
+    that(html.matches("<details>").count() == 2 && html.contains("0.011 t") && !html.contains("secret"), "page")?;
+    that(book.export(&archive).is_err() && book.page(&page).is_err(), "never overwrites")?;
+    write(&receipt, &slip(&first, "changed", "1"))?;
+    refused(Commons::read(&folder, None, None, Some(&receipt)), "does not match")?;
+    write(&receipt, &slip(&pay(&l, 3)?, "secret", "3"))?;
+    that(Commons::read(&folder, None, None, Some(&receipt))?.report()?.at("receipt")?.is("status", "not_in_checked_blocks"), "an unsent payment")?;
+    let node = Site::new(vec![])?;
+    let shop = Provider::new(&folder, &node.url(), &l.key("bob"), "0.101", "test", Arc::new(|_: &str| Ok(String::from("ok"))), None, None)?;
+    that(Provider::answer(&shop, &slip(&first, "secret", "1"))?.at("body")?.is("answer", "ok") && node.posts() == 0, "a paid question is answered after a restart")
+}
+fn offers() -> R<()> {
+    let l = open_lab("")?;
+    let offer = |price: u64, id: &str| sign(obj(vec![("kind", s("offer")), ("chain", s(id)), ("price", n(price)), ("model", s("test"))]), &l.key("bob"));
+    let id = l.c.id.clone();
+    let forged = offer(2, &id)?;
+    let forged = forged.with(vec![("body", forged.at("body")?.with(vec![("price", n(1))]))]);
+    let mut sites = Vec::new();
+    for o in [offer(201, &id)?, offer(100, &id)?, offer(1, "elsewhere")?, forged, offer(0, &id)?].iter() { sites.push(Site::new(vec![("/offer", o)])?); }
+    let urls: Vec<String> = sites.iter().map(|x| x.url()).collect();
+    let r = model::offers(&l.c.folder, &urls)?;
+    let good = r.arr("offers")?;
+    same((good.len(), r.arr("refused")?.len()), (2, 3), "offers")?;
+    same((good[0].u64("price")?, good[1].u64("price")?, good[1].u64("research_share")?), (100, 201, 21), "prices")?;
+    let fresh = l.dir.file("new");
+    for (seller, model) in [(Some(l.who["ann"].as_str()), None), (None, Some("other"))].iter() {
+        refused(model::ask(&Buy { folder: &l.c.folder, node: &urls[1], provider: &urls[1], key: &l.key("ann"), question: Some("hi"), most: "1", receipt: &fresh, seller: *seller, model: *model }), "different")?;
+    }
+    that(!exists(&fresh), "no receipt for a refused offer")
+}
+fn labels() -> R<()> {
+    let l = Lab::new("v0 v1 v2 v3", false, lean::tasks(&root())?, &|_, v| open_genesis(v, 8).with(vec![("network", s("<script>alert(1)</script>"))]))?;
+    let page = l.dir.file("index.html");
+    let book = Commons::read(&l.c.folder, None, None, None)?;
+    book.page(&page)?;
+    let html = read_text(&page)?;
+    that(!html.contains("<script>") && html.contains("&lt;script&gt;") && html.contains("채택된 증명이 없습니다"), "labels are escaped")?;
+    that(book.page(&page).is_err(), "never overwrites")
+}
+fn council() -> R<()> {
+    let mut l = open_lab("w0 w1 w2")?;
+    let new: Vec<String> = ["v0", "w0", "w1", "w2"].iter().map(|k| l.who[*k].clone()).collect();
+    let yes = |l: &Lab, k: &str, number: u64, v: &[String]| l.sign(k, obj(vec![("kind", s("approve")), ("council", n(number)), ("validators", strs(v))]));
+    let change = |l: &Lab, a: Vec<J>| l.tx("ann", "council", vec![("validators", strs(&new)), ("approvals", arr(a))]);
+    let (a, b, c) = (yes(&l, "v0", 1, &new)?, yes(&l, "v1", 1, &new)?, yes(&l, "v2", 1, &new)?);
+    for bad in [vec![a.clone(), b.clone()], vec![a.clone(), a.clone(), a.clone()], vec![a.clone(), b.clone(), yes(&l, "w0", 1, &new)?], vec![a.clone(), b.clone(), yes(&l, "v2", 2, &new)?], vec![a.clone(), b.clone(), yes(&l, "v2", 1, &new[..2])?]] {
+        let e = change(&l, bad)?;
+        refused(l.put(vec![e]), "")?;
+    }
+    let done = change(&l, vec![a, b, c])?;
+    l.put(vec![done.clone()])?;
+    let e = l.tx("ann", "seal", vec![("seal", s(&zeros("0")))])?;
+    refused(l.put(vec![e.clone()]), "")?; // the old validators no longer decide
+    l.voters = vec![String::from("w0"), String::from("w1"), String::from("w2")];
+    refused(l.put(vec![done]), "")?; // and the change cannot be replayed
+    l.put(vec![e])?;
+    same(l.reopen(false)?.validators, new, "new validators")
+}
+fn waiting() -> R<()> { // Lean has not answered: neither yes nor no
+    let mut l = open_lab("")?;
+    let proof = proof_one()?;
+    let e = l.hide("ann", "001", &proof, "s")?;
+    l.put(vec![e])?;
+    let (send, jobs) = sync_channel(5);
+    l.c.background = Some(send);
+    l.c.lean = true;
+    let mut core = Core::new(l.c.clone(), Some(l.key("v0")), None, 4.0)?;
+    let block = l.block(vec![l.show("ann", "001", &proof, "s", None)?]);
+    let r = (0..4).find(|r| Some(core.proposer(*r)) != core.me).unwrap_or(0);
+    let leader = l.voters.iter().find(|k| l.who[*k] == core.proposer(r)).cloned().unwrap_or_default();
+    core.tick(0.0)?;
+    core.start(r)?;
+    core.add(&l.sign(&leader, obj(vec![("kind", s("proposal")), ("height", n(2)), ("round", n(r as u64)), ("block", block.clone()), ("valid_round", J::Int(-1)), ("proof", arr(vec![]))]))?)?;
+    core.tick(1.0)?;
+    same(core.step.as_str(), "propose", "waits")?;
+    let (key, _, _) = jobs.recv_timeout(Duration::from_secs(1)).map_err(|_| E::Bad(String::from("TEST: no Lean job")))?;
+    l.c.checked.lock().unwrap().insert(key, String::new());
+    core.tick(1.2)?;
+    let mine = core.messages.get(&(String::from("prevote"), r, l.who["v0"].clone())).cloned().unwrap_or(J::Null);
+    that(mine.at("body")?.is("block", &digest("block", &block)), "votes once Lean has answered")
+}
+fn seats(l: &Lab, people: &[&str], operators: &[&str], machines: &[&str]) -> J {
+    let rows = people.iter().zip(operators).zip(machines).map(|((k, o), m)| obj(vec![("address", s(&l.who[*k])), ("operator", s(o)), ("machine", s(m))])).collect();
+    obj(vec![("checkpoint", handoff::checkpoint(&l.c)), ("seats", arr(rows))])
+}
+fn handoffs() -> R<()> {
+    let mut l = open_lab("w0")?;
+    l.c.lean = true;
+    let v = ["v0", "v1", "v2", "v3"];
+    same(Plan::new(&l.c, &handoff::draft(&l.c))?.check(&[])?.1, vec![String::from("operator_unknown"), String::from("machine_unknown"), String::from("missing_readiness")], "unknown groups")?;
+    for (o, m, left) in [("aaaa", "xxxy", (0u64, 1u64)), ("aaaa", "xyzw", (0, 3)), ("aabc", "xyzw", (2, 3)), ("abcd", "xxyz", (3, 2)), ("abcd", "xyzw", (3, 3))].iter() {
+        let split = |t: &str| -> Vec<String> { t.chars().map(|c| c.to_string()).collect() };
+        let (o, m) = (split(o), split(m));
+        let (o, m): (Vec<&str>, Vec<&str>) = (o.iter().map(|x| x.as_str()).collect(), m.iter().map(|x| x.as_str()).collect());
+        let p = Plan::new(&l.c, &seats(&l, &v, &o, &m))?;
+        same((p.operator.remaining, p.machine.remaining), *left, "remaining seats")?;
+        same(!p.risks().is_empty(), left.0.min(left.1) < 3, "risk")?;
+        refused(p.checked_addresses(&[]), "on hold")?;
+    }
+    let abcd = ["a", "b", "c", "d"];
+    let data = seats(&l, &v, &abcd, &abcd);
+    let p = Plan::new(&l.c, &data)?;
+    let mut signed = Vec::new();
+    for k in ["v0", "v1", "v2", "v3", "w0"].iter() { signed.push(sign(p.body.clone(), &l.key(k))?); }
+    same(p.checked_addresses(&signed[..4])?, strs(&l.c.validators), "all are ready")?;
+    let twice = vec![signed[0].clone(), signed[1].clone(), signed[2].clone(), signed[1].clone()];
+    for bad in [&signed[..3], &twice[..], &signed[1..]].iter() { refused(p.checked_addresses(bad), "")?; }
+    refused(p.ready(&l.key("w0")), "not a proposed validator")?;
+    p.ready(&l.key("v0"))?;
+    for k in ["height", "council", "head", "network", "tasks", "lean"].iter() {
+        let moved = data.with(vec![("checkpoint", handoff::checkpoint(&l.c).with(vec![(*k, s("different"))]))]);
+        refused(Plan::new(&l.c, &moved), "refresh the plan")?;
+    }
+    for other in [seats(&l, &["v3", "v2", "v1", "v0"], &["d", "c", "b", "a"], &["d", "c", "b", "a"]), seats(&l, &v, &["another", "b", "c", "d"], &abcd), seats(&l, &v, &abcd, &["another", "b", "c", "d"])].iter() {
+        refused(Plan::new(&l.c, other)?.check(&signed[..4]), "does not match")?;
+    }
+    refused(Plan::new(&l.c, &seats(&l, &["v1", "v1", "v2", "v3"], &abcd, &abcd)), "bad validators")
+}
+
+// ---------- community rules ----------
+
+fn board(l: &Lab) -> &community::Community { match &l.c.board { Some(b) => b, None => panic!("no board") } }
+fn review() -> R<()> {
+    let mut l = town(false)?;
+    let id = l.nominate("a", "001", n(10_000))?;
+    for k in ["a", "x"].iter() { let v = l.vote(k, "001", true)?; refused(l.put(vec![v]), "ineligible")?; }
+    let stale = l.vote("b", "001", true)?;
+    let no_ = l.vote("b", "001", false)?;
+    l.put(vec![no_])?;
+    same(l.call("001")?.status, String::from("REJECTED"), "status")?;
+    let e = l.tx("a", "appeal", vec![("task", s("001")), ("proposal", s(&id)), ("note", s("please re-evaluate"))])?;
+    l.put(vec![e])?;
+    let old = l.call("001")?.appeal.ok_or_else(|| E::Bad(String::from("TEST: no appeal")))?;
+    that(old.1 == id && !old.2[&l.who["b"]].0, "the earlier vote stays on record")?;
+    refused(l.put(vec![stale]), "changed proposal")?;
+    let v = l.vote("b", "001", true)?;
+    refused(l.put(vec![v.clone(), v.clone()]), "repeated review")?;
+    that(l.call("001")?.votes.is_empty(), "a refused block changes nothing")?;
+    let rest = vec![v, l.vote("c", "001", true)?, l.vote("d", "001", true)?];
+    l.put(rest)?;
+    let id = l.call("001")?.id;
+    for k in ["a", "b"].iter() { let e = l.join(k, "001", &id, 1)?; refused(l.put(vec![e]), "conflict of interest")?; }
+    l.approve("002", 1)?;
+    same(l.call("002")?.status, String::from("WAITING_FUNDS"), "nothing is left")?;
+    same((board(&l).totals(&l.c)?.mint_reserved, l.c.supply), (10_000, 0), "reserved")?;
+    same(l.reopen(false)?.board, l.c.board.clone(), "replay")
+}
+fn consent() -> R<()> {
+    let mut l = town(false)?;
+    let id = l.approve("001", 1000)?;
+    let old = l.join("x", "001", &id, 1)?;
+    l.put(vec![old.clone()])?;
+    let bye = |l: &Lab| l.tx("x", "leave", vec![("serial", n(1))]);
+    let e = bye(&l)?;
+    l.put(vec![e])?;
+    refused(l.put(vec![old]), "stale consent")?;
+    let e = l.join("x", "001", &id, 2)?;
+    l.put(vec![e])?;
+    let e = bye(&l)?;
+    refused(l.put(vec![e]), "no matching participation")?;
+    let proof = proof_one()?;
+    let e = l.hide("x", "001", &proof, "s")?;
+    l.put(vec![e])?;
+    let e = l.show("x", "001", &proof, "s", Some(1))?;
+    refused(l.put(vec![e]), "stale consent")?;
+    refused(board(&l).eligible(&l.who["x"], "001", l.c.height + 30), "no active consent")?;
+    same(l.c.supply, 0, "nothing was paid")
+}
+fn funding() -> R<()> { // a conservation-preserving starting balance exercises the reservation rules alone
+    let mut l = town(false)?;
+    l.c.supply = 9500;
+    l.c.commons = 500;
+    let x = l.who["x"].clone();
+    l.c.balances.insert(x, 9000);
+    l.nominate("author", "001", n(1000))?;
+    l.approve("002", 800)?;
+    l.agree("001")?;
+    let won = l.call("002")?;
+    same((won.mint, won.pool), (Some(300), Some(500)), "mixed sources")?;
+    same(l.call("001")?.status, String::from("WAITING_FUNDS"), "the later approval waits")?;
+    let mut b = board(&l).clone();
+    same(b.totals(&l.c)?.pool_available, 0, "all reserved")?;
+    b.advance(won.until + 1);
+    b.fund(&l.c)?;
+    let t = b.totals(&l.c)?;
+    same((t.pool_available, t.mint_available, l.c.supply), (500, 500, 9500), "expiry frees the funds")
+}
+fn legacy() -> R<()> {
+    let mut l = Lab::new("a b c d author x", false, lean::tasks(&root())?, &|_, v| community_genesis(v, 10_000, 5).without("rules"))?;
+    that(l.c.board.is_none(), "no board on an older network")?;
+    refused(l.nominate("author", "001", n(10_000)), "unknown entry kind")?;
+    l.c.supply = l.c.cap;
+    l.c.commons = l.c.cap;
+    let proof = proof_one()?;
+    let e = l.hide("x", "001", &proof, "s")?;
+    l.put(vec![e])?;
+    let e = l.show("x", "001", &proof, "s", None)?;
+    refused(l.put(vec![e]), "supply cap")?;
+    that(l.c.balances.is_empty() && l.c.commons == l.c.supply, "nothing moved")
+}
+fn prices() -> R<()> {
+    let mut l = town(false)?;
+    refused(l.nominate("author", "001", n(10_001)), "reward must fit")?;
+    refused(l.nominate("author", "001", J::Bool(true)), "reward must fit")?;
+    l.nominate("author", "001", n(10_000))?;
+    let mut more = (*l.c.tasks).clone();
+    let copy = Task { id: String::from("new-name"), title: String::from("x"), ..more["001"].clone() };
+    more.insert(String::from("new-name"), copy);
+    l.c.tasks = Arc::new(more);
+    refused(l.nominate("author", "new-name", n(1)), "duplicate problem")?;
+    let e = l.tx("x", "nominate", vec![("task", s("003")), ("previous", J::Null), ("task_digest", s("wrong")), ("note", s("other revision")), ("reward", n(5))])?;
+    refused(l.put(vec![e]), "changed task")?;
+    let e = l.tx("x", "nominate", vec![("task", s("003")), ("previous", J::Null), ("task_digest", s(&l.c.tasks["003"].digest)), ("note", s("hidden\u{202e}text")), ("reward", n(5))])?;
+    refused(l.put(vec![e]), "public reason")
+}
+fn roster() -> R<()> {
+    let mut l = town(true)?;
+    let k = ["a", "b", "c", "next"];
+    let p = Plan::new(&l.c, &seats(&l, &k, &k, &k))?;
+    let list = strs(&p.addresses);
+    let step = handoff::transition(&l.c, &list, &p.id()).with(vec![("kind", s("approve")), ("validators", list.clone())]);
+    let (mut yes, mut ready) = (Vec::new(), Vec::new());
+    for x in &k[..3] { yes.push(sign(step.clone(), &l.key(x))?); }
+    for x in k.iter() { ready.push(sign(p.body.clone(), &l.key(x))?); }
+    let swap = |l: &Lab, r: Vec<J>| l.tx("a", "council", vec![("validators", list.clone()), ("approvals", arr(yes.clone())), ("ready", arr(r)), ("plan", s(&p.id()))]);
+    for bad in [ready[..3].to_vec(), vec![ready[0].clone(), ready[1].clone(), ready[2].clone(), ready[0].clone()]] { let e = swap(&l, bad)?; refused(l.put(vec![e]), "missing")?; }
+    let e = swap(&l, ready.clone())?;
+    l.put(vec![e])?;
+    same((l.c.validators.clone(), l.reopen(false)?.council), (p.addresses.clone(), 1), "every candidate signed")
+}
+fn mirrors() -> R<()> {
+    let mut l = town(false)?;
+    l.nominate("author", "001", n(10_000))?;
+    let from = l.c.folder.clone();
+    write_new(&from.join("notes.txt"), "private", 0o644)?;
+    let (out, head) = (l.dir.file("copy"), l.c.head.clone());
+    refused(node::mirror(&from, &l.dir.file("missing"), 2, &head, &[]), "no verified source")?;
+    refused(node::mirror(&from, &out, 1, &zeros("0"), &[]), "checkpoint does not match")?;
+    that(!exists(&out), "a refused copy leaves nothing")?;
+    node::mirror(&from, &out, 1, &head, &[])?;
+    let mut names: Vec<String> = std::fs::read_dir(&out)?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    same(names, vec![String::from("chain"), String::from("genesis.json")], "only public files")?;
+    refused(node::mirror(&from, &out, 1, &head, &[]), "choose a new node folder")?;
+    let blank = l.dir.file("blank");
+    write(&blank.join("genesis.json"), &load(&from.join("genesis.json"))?)?;
+    let site = Site::new(vec![("/block/1", &load(&l.c.path(1))?)])?;
+    let dead = url(ports(1)?[0]);
+    node::mirror(&blank, &l.dir.file("restored"), 1, &head, &[dead, site.url()])?;
+    same(Chain::open(&l.dir.file("restored"), false)?.head, head, "restored from the second peer")
+}
+/// Rejected once, corrected, then accepted by a, b and c.
+fn appealed(l: &mut Lab) -> R<String> {
+    let id = l.nominate("author", "001", n(10_000))?;
+    let no_ = vec![l.vote("a", "001", false)?, l.vote("d", "001", false)?];
+    l.put(no_)?;
+    let e = l.tx("author", "appeal", vec![("task", s("001")), ("proposal", s(&id)), ("note", s("corrected"))])?;
+    l.put(vec![e])?;
+    l.agree("001")?;
+    Ok(l.call("001")?.id)
+}
+fn copies() -> R<()> {
+    let mut l = town(false)?;
+    let id = appealed(&mut l)?;
+    let e = l.join("d", "001", &id, 1)?;
+    refused(l.put(vec![e]), "conflict of interest")?; // reviewer before the appeal
+    let e = l.join("x", "001", &id, 1)?;
+    l.put(vec![e])?;
+    let (kept, seats) = (l.c.board.clone(), l.c.validators.clone());
+    let (mut trial, sibling) = (l.c.clone(), l.c.clone());
+    trial.validators.pop();
+    if let Some(b) = trial.board.as_mut() { for c in b.calls.values_mut() { c.status = String::from("EXPIRED"); c.votes.clear(); c.appeal = None; } b.members.clear(); }
+    for c in [&l.c, &sibling, &l.reopen(false)?].iter() { that(c.board == kept && c.validators == seats, "a trial changed the ledger")?; }
+    Ok(())
+}
+fn solvers() -> R<()> {
+    let mut l = town(true)?;
+    let id = appealed(&mut l)?;
+    let e = vec![l.join("x", "001", &id, 1)?, l.join("y", "001", &id, 1)?];
+    l.put(e)?;
+    let proof = proof_one()?;
+    let e = vec![l.hide("x", "001", &proof, "x")?, l.hide("y", "001", &proof, "y")?];
+    l.put(e)?;
+    let (x, y) = (l.show("x", "001", &proof, "x", Some(1))?, l.show("y", "001", &proof, "y", Some(1))?);
+    let before = (l.c.summary(), l.c.board.clone());
+    for pair in [vec![x.clone(), y.clone()], vec![y.clone(), x.clone()]] {
+        refused(l.c.after(&l.block(pair), true), "already solved")?;
+        same((l.c.summary(), l.c.board.clone()), before.clone(), "rollback")?;
+    }
+    l.put(vec![x])?;
+    refused(l.put(vec![y]), "")?;
+    let again = l.reopen(true)?;
+    same((again.summary(), again.balances.len(), l.balance("x")), (l.c.summary(), 1, 10_000), "one payment")?;
+    same(board(&l).totals(&l.c)?.mint_reserved, 0, "nothing reserved")
+}
+fn oracle() -> R<()> { // whole-number reference in approval order, including cases that skip a large unaffordable task
+    let l = town(false)?;
+    let mut dice = Dice { state: 1227 };
+    for _ in 0..200 {
+        let mut c = l.c.clone();
+        c.commons = dice.below(1001);
+        c.supply = 9000 + dice.below(1001);
+        let asks: Vec<u64> = (0..12).map(|_| 1 + dice.below(1500)).collect();
+        let mut b = community::Community::new();
+        for (i, r) in asks.iter().enumerate() {
+            let turn = (i * 5) % 12; // names are not in approval order
+            b.calls.insert(format!("{:02}", turn), Call { id: String::new(), author: String::new(), problem: String::new(), task_digest: String::new(), reward: *r, note: String::new(), until: 1,
+                status: String::from("WAITING_FUNDS"), votes: Votes::new(), appeal: None, order: Some(i as u64), mint: None, pool: None });
+        }
+        let (mut pool, mut room) = (c.commons, 10_000 - c.supply);
+        let mut wanted = BTreeMap::new();
+        for (i, price) in asks.iter().enumerate() { if *price <= pool + room {
+            let mint = price.saturating_sub(pool);
+            wanted.insert(i as u64, (Some(price - mint), Some(mint)));
+            room -= mint;
+            pool -= price - mint;
+        } }
+        b.fund(&c)?;
+        b.fund(&c)?;
+        let got: BTreeMap<u64, (Option<u64>, Option<u64>)> = b.calls.values().filter(|p| p.status == "OPEN").map(|p| (p.order.unwrap_or(99), (p.pool, p.mint))).collect();
+        same(got, wanted, "funding")?;
+        let t = b.totals(&c)?;
+        same((t.pool_reserved, t.pool_available, t.mint_reserved, t.mint_available), (c.commons - pool, pool, 10_000 - c.supply - room, room), "totals")?;
+    }
+    Ok(())
+}
+fn expiry() -> R<()> {
+    let mut l = town(false)?;
+    appealed(&mut l)?;
+    l.approve("002", 10_000)?;
+    same(l.call("002")?.status, String::from("WAITING_FUNDS"), "no room yet")?;
+    let end = l.call("001")?.until;
+    for (height, wanted) in [(end, "WAITING_FUNDS"), (end + 1, "OPEN")].iter() { // boundary fixture: skip empty time
+        let mut b = board(&l).clone();
+        b.advance(*height);
+        b.fund(&l.c)?;
+        same(b.calls["002"].status.as_str(), *wanted, "released exactly after the deadline")?;
+        same(b.totals(&l.c)?.mint_reserved, 10_000, "reserved once")?;
+    }
+    same(l.call("001")?.status, String::from("OPEN"), "the ledger itself is unchanged")
+}
+fn billing() -> R<()> {
+    let mut l = town(false)?;
+    let node = Site::new(vec![])?;
+    let mut shop = Provider::new(&l.c.folder, &node.url(), &l.key("y"), "0.1", "local", Arc::new(|_: &str| Ok("가".repeat(1000))), None, None)?;
+    let x = l.who["x"].clone();
+    { let mut b = shop.book.lock().unwrap(); b.chain.balances.insert(x.clone(), 1000); b.chain.supply = 1000; }
+    shop.most = 10_000;
+    let bill = l.tx("x", "payment", vec![("to", s(&l.who["y"])), ("amount", n(100)), ("nonce", n(1)), ("memo", s(&question("hello", "salt")))])?;
+    refused(Provider::answer(&shop, &obj(vec![("payment", bill), ("question", s("hello")), ("salt", s("salt"))])), "too large")?;
+    that(node.posts() == 0 && shop.turn.lock().unwrap().answers.is_empty(), "an answer that cannot be delivered is not billed")?;
+
+    // Another client creates the same receipt between the price check and the payment.
+    let id = l.approve("001", 10_000)?;
+    let proof = proof_one()?;
+    let e = l.join("x", "001", &id, 1)?;
+    l.put(vec![e])?;
+    let e = l.hide("x", "001", &proof, "s")?;
+    l.put(vec![e])?;
+    let e = l.show("x", "001", &proof, "s", Some(1))?;
+    l.put(vec![e])?;
+    let receipt = l.dir.file("receipt");
+    let (r, taken) = (receipt.clone(), obj(vec![("already", s("pending"))]));
+    let t = taken.clone();
+    let offer = sign(obj(vec![("kind", s("offer")), ("chain", s(&l.c.id)), ("price", n(10)), ("model", s("local"))]), &l.key("y"))?;
+    let site = Site::with(vec![("/offer", &offer)], Some(Box::new(move || { let _ = model::save_receipt(&r, &t); })))?;
+    let at = site.url();
+    refused(model::ask(&Buy { folder: &l.c.folder, node: &at, provider: &at, key: &l.key("x"), question: Some("different"), most: "1", receipt: &receipt, seller: None, model: None }), "receipt already created")?;
+    same((site.posts(), load(&receipt)?), (0, taken), "the first receipt stays and nothing is sent")
+}
+
+// ---------- real nodes over HTTP ----------
+
+fn heights(ports: &[u16], height: u64) -> R<bool> {
+    let mut heads = BTreeSet::new();
+    for p in ports { let x = status(*p)?; if x.u64("height")? != height { return Ok(false); } heads.insert(x.str("head")?.to_string()); }
+    Ok(heads.len() == 1)
+}
+/// Four validators and a follower; one stops, the rest continue, and it catches up after its return.
+fn restart() -> R<()> {
+    let l = Lab::new("v0 v1 v2 v3 founder ann bob", false, lean::tasks(&root())?, &|w, v| old_genesis(v, obj(vec![("mode", s("stream")), ("percent", n(50)), ("address", s(&w["founder"]))])))?;
+    let g = load(&l.c.folder.join("genesis.json"))?;
+    let p = ports(5)?;
+    let begin = |i: usize| { let k = l.key(&format!("v{}", i)); boot(&l.dir.file(&format!("n{}", i)), if i < 4 { Some(&k) } else { None }, p[i], &p, &l.dir.file(&format!("r{}", i)), 200) };
+    let mut nodes = Vec::new();
+    for i in 0..5 { write(&l.dir.file(&format!("n{}/genesis.json", i)), &g)?; nodes.push(Some(begin(i)?)); }
+    let mine = text_of(&l.c.folder);
+    let proof = text_of(&l.dir.file("proof"));
+    write_new(Path::new(&proof), &proof_one()?, 0o644)?;
+    let ann = text_of(&l.key("ann"));
+    that(call(&["node", "claim", &mine, &url(p[4]), "001", &proof, &ann])?.contains("balance 5"), "claim through a follower")?;
+    if let Some(x) = nodes[2].take() { x.stop(); }
+    that(call(&["node", "send", &mine, &url(p[0]), &l.who["bob"], "2", &ann])?.contains("sent in block 3"), "three of four continue")?;
+    nodes[2] = Some(begin(2)?);
+    wait("the returned node catches up", 60, &|| heights(&p, 3))?;
+    let b = status(p[4])?.at("balances")?.clone();
+    same((b.u64(&l.who["ann"])?, b.u64(&l.who["bob"])?, b.u64(&l.who["founder"])?), (3, 2, 5), "balances")?;
+    for x in nodes { if let Some(x) = x { x.stop(); } }
+    call(&["node", "audit", &text_of(&l.dir.file("n4"))]).map(|_| ())
+}
+
+/// A real network under a flood, with paid questions and new validators taking over.
+fn everything() -> R<()> {
+    let l = Lab::new("v0 v1 v2 v3 w0 w1 w2 ann bob other kim", false, lean::tasks(&root())?, &|_, v| open_genesis(v, 10))?;
+    let names = ["v0", "v1", "v2", "v3", "w0", "w1", "w2"];
+    let g = load(&l.c.folder.join("genesis.json"))?;
+    let p = ports(7)?;
+    let mut nodes = Vec::new();
+    for i in 0..7 {
+        write(&l.dir.file(&format!("n{}/genesis.json", i)), &g)?;
+        nodes.push(boot(&l.dir.file(&format!("n{}", i)), Some(&l.key(names[i])), p[i], &p, &l.dir.file(&format!("r{}", i)), 2000)?);
+    }
+    let mine = text_of(&l.c.folder);
+    let file = |k: &str| text_of(&l.dir.file(k));
+    // Packets without work, wrong votes and broken text, as fast as possible.
+    let mut junk = vec![J::Null, n(3), obj(vec![("body", arr(vec![]))]), obj(vec![("body", obj(vec![("chain", s(&l.c.id)), ("kind", s("prevote"))]))])];
+    for i in 0..20 { junk.push(l.sign("bob", obj(vec![("kind", s("seal")), ("seal", s(&format!("{:096x}", i))), ("work", n(0))]))?); }
+    let junk = obj(vec![("packets", arr(junk.iter().cycle().take(240).cloned().collect()))]);
+    let (stop, targets) = (Stop::new(), p.clone());
+    let halt = stop.clone();
+    let attacker = std::thread::spawn(move || { let mut sent = 0; while !halt.on() { for q in &targets { let _ = fetch(&format!("{}/gossip", url(*q)), Some(&junk), 2); sent += 1; } } sent });
+    write_new(&l.dir.file("proof"), &proof_one()?, 0o644)?;
+    let won = call(&["node", "claim", &mine, &url(p[5]), "001", &file("proof"), &file("ann")]);
+    stop.set();
+    let sent = attacker.join().unwrap_or(0);
+    that(won?.contains("balance 10"), "a claim during the flood")?;
+    that(sent > 50, "the flood was too small")?;
+    same(status(p[0])?.u64("waiting")?, 0, "none of the junk was kept")?;
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let works: model::Ask = Arc::new(move |q: &str| { log.lock().unwrap().push(q.to_string()); Ok(format!("answer to {}", q)) });
+    let shop = Arc::new(Provider::new(&l.c.folder, &url(p[1]), &l.key("bob"), "0.5", "test", works.clone(), Some(3), Some(10))?);
+    let shut = Stop::new();
+    let place = model::open_shop(shop.clone(), "127.0.0.1", 0, shut.clone())?;
+    let at = format!("http://{}", place);
+    let buy = |k: &str, q: &str, most: &str, receipt: &str| model::ask(&Buy { folder: &l.c.folder, node: &url(p[0]), provider: &at, key: &l.key(k), question: Some(q), most, receipt: &l.dir.file(receipt), seller: None, model: None });
+    let failed = |r: R<String>, code: u16| -> R<()> { match r { Err(E::Http(c, _)) if c == code => Ok(()), other => Err(E::Bad(format!("TEST: expected {}, got {:?}", code, other))) } };
+    let money = || -> R<u64> { status(p[0])?.at("balances")?.u64(&l.who["ann"]) };
+    refused(buy("ann", "hi", "0.4", "receipt"), "above your limit")?;
+    refused(buy("w0", "hi", "1", "poor"), "not enough coins")?;
+    shop.turn.lock().unwrap().ask = Arc::new(|_: &str| Err(E::Io(String::from("model is down"))));
+    failed(buy("ann", "hi", "0.5", "receipt"), 502)?;
+    shop.turn.lock().unwrap().ask = Arc::new(|_: &str| Ok(String::from(" ")));
+    failed(buy("ann", "hi", "0.5", "receipt"), 402)?;
+    same(money()?, 10_000, "no answer, no charge")?;
+    shop.turn.lock().unwrap().ask = works;
+    for _ in 0..2 { same(buy("ann", "hi", "0.5", "receipt")?, String::from("answer to hi"), "the second time only fetches it again")?; }
+    same((calls.lock().unwrap().len(), shop.turn.lock().unwrap().remaining), (1, Some(0)), "one question, one call")?;
+    failed(buy("ann", "new", "0.5", "next"), 402)?;
+    { let mut t = shop.turn.lock().unwrap(); t.remaining = Some(1); t.deadline = Some(Instant::now()); }
+    failed(buy("ann", "new", "0.5", "next"), 402)?;
+    same(shop.turn.lock().unwrap().remaining, Some(1), "a closed shop uses no call")?;
+    let cheat = load(&l.dir.file("receipt"))?.with(vec![("question", s("another question"))]);
+    failed(fetch(&format!("{}/ask", at), Some(&cheat), 30).map(|_| String::new()), 402)?;
+    let before = status(p[0])?;
+    same((money()?, before.at("balances")?.u64(&l.who["bob"])?, before.u64("commons")?), (9500, 450, 50), "paid once")?;
+
+    // A common checkpoint before the hand-over, including a pending bonus.
+    let plan = file("plan.json");
+    call(&["node", "handoff-plan", &file("n0"), &file("draft.json")])?;
+    let draft = load(&l.dir.file("draft.json"))?;
+    let new = [(0usize, "v0"), (4, "w0"), (5, "w1"), (6, "w2")];
+    let rows = new.iter().map(|(_, k)| obj(vec![("address", s(&l.who[*k])), ("operator", s(k)), ("machine", s(&format!("machine-{}", k)))])).collect();
+    write(Path::new(&plan), &draft.with(vec![("seats", arr(rows))]))?;
+    let mut ready: Vec<String> = Vec::new();
+    for (i, k) in new.iter() {
+        wait("same checkpoint", 30, &|| Ok(status(p[*i])?.at("head")? == draft.at("checkpoint")?.at("head")?))?;
+        let out = file(&format!("ready-{}", k));
+        call(&["node", "ready", &file(&format!("n{}", i)), &plan, &file(k), &out])?;
+        ready.push(String::from("--ready"));
+        ready.push(out);
+    }
+    let with = |w: &[&str]| -> R<String> { let mut all = w.to_vec(); all.extend(ready.iter().map(|x| x.as_str())); call(&all) };
+    that(with(&["node", "handoff-check", &file("n0"), &plan])?.contains("PREFLIGHT_OK"), "preflight")?;
+    for k in ["v0", "v1", "v2"].iter() { with(&["node", "approve", &mine, &url(p[0]), &file(k), &file(&format!("yes-{}", k)), "--plan", &plan])?; }
+    that(with(&["node", "council", &mine, &url(p[0]), &file("ann"), &file("yes-v0"), &file("yes-v1"), &file("yes-v2"), "--plan", &plan])?.contains("confirmed proposed validators"), "council")?;
+    for q in &p[4..] { wait("the new validators know", 30, &|| Ok(status(*q)?.u64("council")? == 1))?; }
+    let kept = nodes.split_off(4);
+    for x in nodes { x.stop(); } // even v0, which still has a seat
+    shut.set();
+    net::wake(place);
+    let book = Commons::read(&l.c.folder, Some(&url(p[4])), Some(&l.who["ann"]), Some(&l.dir.file("receipt")))?;
+    same(json::encode(&crate::ledger::counts(&book.chain.balances)), json::encode(before.at("balances")?), "balances")?;
+    let r = book.report()?;
+    that(r.at("receipt")?.is("status", "confirmed") && r.u64("research_pending")? == 50, "receipt")?;
+    refused(Plan::new(&book.chain, &load(Path::new(&plan))?), "refresh the plan")?;
+
+    // Only the model's output is simulated. No old node or model provider is available.
+    let other = Provider::new(&l.c.folder, &url(p[5]), &l.key("other"), "0.1", "new", Arc::new(|_: &str| Ok(String::from("new answer"))), Some(1), None)?;
+    let shut = Stop::new();
+    let place = model::open_shop(Arc::new(other), "127.0.0.1", 0, shut.clone())?;
+    let got = model::ask(&Buy { folder: &l.c.folder, node: &url(p[6]), provider: &format!("http://{}", place), key: &l.key("ann"), question: Some("second"), most: "0.1", receipt: &l.dir.file("second"),
+                                seller: Some(&l.who["other"]), model: Some("new") });
+    shut.set();
+    net::wake(place);
+    same(got?, String::from("new answer"), "a new provider")?;
+    let asked = Mutex::new(Vec::new());
+    let think = |q: &str| -> R<String> { asked.lock().unwrap().push(q.to_string()); Ok(String::from("induction xs with\n| nil => rfl\n| cons x xs ih => simp [double, total, ih]; omega")) };
+    refused(book.solve("002", "003", 1, &l.dir.file("notes"), &think), "verified public proof")?;
+    that(asked.lock().unwrap().is_empty(), "the model was asked too early")?;
+    write_new(&l.dir.file("next-proof"), &book.solve("002", "001", 1, &l.dir.file("notes"), &think)?, 0o644)?;
+    that(asked.lock().unwrap()[0].contains("theorem total_reverse") && asked.lock().unwrap()[0].contains("theorem total_double"), "example and target")?;
+    that(call(&["node", "claim", &mine, &url(p[4]), "002", &file("next-proof"), &file("kim")])?.contains("balance 10.06"), "fees reach the next proof")?;
+    let after = Commons::read(&l.c.folder, Some(&url(p[4])), Some(&l.who["kim"]), Some(&l.dir.file("second")))?;
+    same((after.chain.balance(&l.who["other"]), after.chain.balance(&l.who["bob"])), (90, 450), "providers")?;
+    let r = after.report()?;
+    same((r.u64("research_pending")?, r.u64("research_paid")?, r.u64("verified_proofs")?, r.at("participant")?.u64("research_bonus")?, r.at("receipt")?.u64("research_added")?), (0, 60, 2, 60, 10), "bonus")?;
+    that(call(&["node", "send", &mine, &url(p[4]), &l.who["bob"], "0.25", &file("ann")])?.contains("sent"), "send")?;
+    for x in kept { x.stop(); }
+    call(&["node", "audit", &file("n4")]).map(|_| ())
+}

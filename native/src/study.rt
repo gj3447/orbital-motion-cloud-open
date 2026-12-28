@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+// Train a small Lean next-token model from proofs rechecked by this machine. No model service, external dataset, or payment.
+// Scores are for single-token suggestions on later proofs, not whole-problem success.
+use crate::base::*;
+use crate::commons::Commons;
+use crate::json::{self, arr, n, obj, s, J};
+use crate::learn;
+use crate::node::Out;
+use crate::options::Args;
+use crate::unicode::{is_space, is_word};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+const VERSION: &str = "lean-ngrams-1";
+pub type Counts = BTreeMap<String, BTreeMap<String, u64>>;
+/// Task, task digest and proof, in ledger order.
+pub type Proof = (String, String, String);
+
+pub fn tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    for c in text.chars() {
+        if is_word(c) { word.push(c); continue; }
+        if !word.is_empty() { out.push(std::mem::take(&mut word)); }
+        if !is_space(c) { out.push(c.to_string()); }
+    }
+    if !word.is_empty() { out.push(word); }
+    out
+}
+fn rule(name: &str, x: &[u64]) -> R<Vec<u64>> { learn::run(name, x).ok_or_else(|| E::Bad(format!("invalid {} question", name))) }
+/// Whole-number ranks in lexical order. Zero separates proofs and never names a token.
+fn rank(words: BTreeSet<String>) -> (Vec<String>, BTreeMap<String, u64>) {
+    let mut list = vec![String::new()];
+    list.extend(words);
+    let ids = list.iter().enumerate().map(|(i, w)| (w.clone(), i as u64)).collect();
+    (list, ids)
+}
+pub fn fit(proofs: &[Proof]) -> R<Counts> {
+    let runs: Vec<Vec<String>> = proofs.iter().map(|p| tokens(&p.2)).collect();
+    let (list, ids) = rank(runs.iter().flatten().cloned().collect());
+    need(list.len() > 1, "no training tokens")?;
+    let mut question = Vec::new();
+    for run in &runs { for w in run { question.push(ids[w]); } question.push(0); }
+    let mut counts = Counts::new();
+    for r in rule("fit", &question)?.chunks(4) {
+        let key: Vec<&str> = [r[0], r[1]].iter().filter(|k| **k > 0).map(|k| list[*k as usize].as_str()).collect();
+        counts.entry(key.join(" ")).or_insert_with(BTreeMap::new).insert(list[r[2] as usize].clone(), r[3]);
+    }
+    Ok(counts)
+}
+fn pack(counts: &Counts, extra: &[String]) -> (Vec<String>, BTreeMap<String, u64>, Vec<u64>) {
+    let mut words: BTreeSet<String> = extra.iter().cloned().collect();
+    for (k, hist) in counts { for w in k.split_whitespace() { words.insert(w.to_string()); } for w in hist.keys() { words.insert(w.clone()); } }
+    let (list, ids) = rank(words);
+    let mut rows = vec![0];
+    for (k, hist) in counts {
+        let mut pair = vec![0, 0];
+        for w in k.split_whitespace() { pair.push(ids[w]); }
+        for (w, count) in hist { rows.extend_from_slice(&[pair[pair.len() - 2], pair[pair.len() - 1], ids[w], *count]); rows[0] += 1; }
+    }
+    (list, ids, rows)
+}
+pub fn choose(counts: &Counts, prefix: &[String], order: usize) -> R<String> {
+    need(counts.get("").map(|h| !h.is_empty()).unwrap_or(false), "no model counts")?;
+    let tail = &prefix[prefix.len() - prefix.len().min(order.min(2))..];
+    let (list, ids, mut question) = pack(counts, tail);
+    let mut pair = vec![0, 0];
+    for w in tail { pair.push(ids[w]); }
+    question.extend_from_slice(&pair[pair.len() - 2..]);
+    Ok(list[rule("pick", &question)?[0] as usize].clone())
+}
+fn evaluate(counts: &Counts, held: &[Proof]) -> R<J> {
+    let runs: Vec<Vec<String>> = held.iter().map(|p| tokens(&p.2)).collect();
+    let words: Vec<String> = runs.iter().flatten().cloned().collect();
+    need(!words.is_empty(), "no evaluation tokens")?;
+    let (_, ids, mut question) = pack(counts, &words);
+    for run in &runs { for w in run { question.push(ids[w]); } question.push(0); }
+    let r = rule("score", &question)?;
+    need(r.len() == 3 * held.len() + 4, "incomplete rule evaluation")?;
+    let rows = held.iter().enumerate().map(|(i, p)| obj(vec![("task", s(&p.0)), ("tokens", n(runs[i].len() as u64)), ("hits", arr(r[i * 3..i * 3 + 3].iter().map(|x| n(*x)).collect()))])).collect();
+    let last = &r[r.len() - 4..];
+    Ok(obj(vec![("tokens", n(words.len() as u64)), ("most_common", n(last[0])), ("one_previous", n(last[1])), ("two_previous", n(last[2])), ("by_task", arr(rows)),
+                ("decision", s(if last[3] == 1 { "RECOMMEND" } else { "HOLD" }))]))
+}
+pub struct Source { pub proofs: Vec<Proof>, pub id: String, pub head: String, pub height: u64 }
+pub fn source(book: &Commons) -> Source {
+    let c = &book.chain;
+    Source { proofs: book.proofs.iter().map(|r| (r.task.clone(), c.tasks[&r.task].digest.clone(), r.proof.clone())).collect(), id: c.id.clone(), head: c.head.clone(), height: c.height }
+}
+pub fn train(b: &Source) -> R<J> {
+    need(b.proofs.len() >= 3, "need at least three verified proofs")?;
+    let split = rule("split", &[b.proofs.len() as u64])?[0] as usize;
+    let counts = fit(&b.proofs[..split])?;
+    let summary = evaluate(&counts, &b.proofs[split..])?;
+    let table = obj(counts.iter().map(|(k, h)| (k.as_str(), obj(h.iter().map(|(w, c)| (w.as_str(), n(*c))).collect()))).collect());
+    let training = arr(b.proofs[..split].iter().map(|p| arr(vec![s(&p.0), s(&p.1)])).collect());
+    Ok(obj(vec![("version", s(VERSION)), ("network", s(&b.id)), ("head", s(&b.head)), ("height", n(b.height)), ("training", training), ("evaluation", summary), ("counts", table)]))
+}
+pub fn counts_of(model: &J) -> R<Counts> {
+    let mut out = Counts::new();
+    for (k, h) in model.at("counts")?.as_obj().cloned().unwrap_or_default() {
+        let mut hist = BTreeMap::new();
+        for (w, c) in h.as_obj().cloned().unwrap_or_default() { hist.insert(w, c.as_u64().ok_or_else(|| E::Bad(String::from("bad model count")))?); }
+        out.insert(k, hist);
+    }
+    Ok(out)
+}
+/// Rebuild from a separately checked checkpoint. A file's own recommendation is not evidence.
+pub fn verify(b: &Source, model: &J) -> R<J> {
+    need(model.is("version", VERSION), "different model version")?;
+    need(model.is("network", &b.id) && model.get("height") == Some(&n(b.height)) && model.is("head", &b.head), "different ledger checkpoint")?;
+    let expected = train(b)?;
+    need(*model == expected, "model counts, training provenance or holdout result differ")?;
+    Ok(obj(vec![("verified", J::Bool(true)), ("height", n(b.height)), ("head", s(&b.head)), ("decision", expected.at("evaluation")?.at("decision")?.clone())]))
+}
+pub fn command(what: &str, a: &Args, out: Out<'_>) -> R<i32> {
+    match what {
+        "train" => {
+            let model = train(&source(&Commons::read(Path::new(a.one("folder")), a.get("node"), None, None)?))?;
+            write_new(Path::new(a.one("out")), &json::readable(&model, 0), 0o644)?;
+            out(&json::pretty(&model.without("counts"), 2));
+        }
+        "verify" => out(&json::pretty(&verify(&source(&Commons::read(Path::new(a.one("folder")), None, None, None)?), &load(Path::new(a.one("model")))?)?, 0)),
+        _ => {
+            let model = load(Path::new(a.one("model")))?;
+            need(model.is("version", VERSION), "different tokenizer")?;
+            need(model.at("evaluation")?.is("decision", "RECOMMEND"), "holdout did not beat both baselines")?;
+            let text = String::from_utf8(input()?).map_err(|_| E::Refused(String::from("prefix is not UTF-8")))?;
+            need(text.chars().count() <= 20000, "prefix too long")?;
+            out(&json::readable(&obj(vec![("suggestion", s(&choose(&counts_of(&model)?, &tokens(&text), 2)?)), ("source_head", model.at("head")?.clone())]), 0));
+        }
+    }
+    Ok(0)
+}

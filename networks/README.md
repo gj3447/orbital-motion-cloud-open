@@ -21,12 +21,12 @@ One operator still holds all four validator keys, so it is not decentralised yet
 ## 직접 확인하고 돌려 보기
 
 ```sh
-python3 omc_node.py audit networks/open-1             # 서명, 잔액, 증명을 첫 블록부터 재검사
+omc-open node audit networks/open-1             # 서명, 잔액, 증명을 첫 블록부터 재검사
 
-python3 omc_node.py init my-net --network my-net --validator 주소1 --validator 주소2 --validator 주소3 --validator 주소4
-python3 omc_node.py run my-net --key v1.pem --port 9641 --peer http://127.0.0.1:9642 --peer http://127.0.0.1:9643 --peer http://127.0.0.1:9644
-python3 omc_node.py claim my-net http://127.0.0.1:9641 001 proof.txt my-key.pem
-python3 omc_node.py send my-net http://127.0.0.1:9641 받는주소 0.5 my-key.pem
+omc-open node init my-net --network my-net --validator 주소1 --validator 주소2 --validator 주소3 --validator 주소4
+omc-open node run my-net --key v1.pem --port 9641 --peer http://127.0.0.1:9642 --peer http://127.0.0.1:9643 --peer http://127.0.0.1:9644
+omc-open node claim my-net http://127.0.0.1:9641 001 proof.txt my-key.pem
+omc-open node send my-net http://127.0.0.1:9641 받는주소 0.5 my-key.pem
 ```
 
 노드마다 `my-net` 폴더를 따로 복사해 씁니다. `--key` 없이 실행하면 투표하지 않고 장부를 받아 검사하고 전달만 합니다.
@@ -39,7 +39,7 @@ python3 omc_node.py send my-net http://127.0.0.1:9641 받는주소 0.5 my-key.pe
 ### 1. 제공자는 연산 범위와 단가를 정합니다
 
 ```sh
-OMC_MODEL=qwen3 python3 omc_model.py serve my-net http://127.0.0.1:9641 provider.pem --price 0.1 --minutes 30 --max-calls 10
+OMC_MODEL=qwen3 omc-open model serve my-net http://127.0.0.1:9641 provider.pem --price 0.1 --minutes 30 --max-calls 10
 ```
 
 한 번 실행할 때 30분 동안 최대 10회만 새 추론을 시작합니다. 실패한 호출도 연산 한도를 씁니다. 빈 답과 실패에는 이 제공자 프로그램이 결제를 제출하지 않습니다.
@@ -49,7 +49,7 @@ Ctrl+C로 이후 제공을 중단할 수 있습니다. 다시 시작하면 시�
 ### 2. 이용자는 조건을 확인한 뒤 선택합니다
 
 ```sh
-python3 omc_model.py offers my-net http://127.0.0.1:9650 http://127.0.0.1:9651
+omc-open model offers my-net http://127.0.0.1:9650 http://127.0.0.1:9651
 ```
 
 알고 있는 주소를 하나 이상 넣으세요. 질문과 개인 키 없이 제공자의 서명, 같은 시험망인지, 단가가 유효한지 확인합니다.
@@ -60,7 +60,7 @@ python3 omc_model.py offers my-net http://127.0.0.1:9650 http://127.0.0.1:9651
 ```sh
 # 첫 줄의 주소는 별도로 확인한 제공자의 공개 주소로 바꿉니다. 결제자 키는 제공자 키와 달라야 합니다.
 seller='omc1...'
-python3 omc_model.py ask my-net http://127.0.0.1:9641 http://127.0.0.1:9650 my-key.pem .omc/question-1.json "질문" --seller "$seller" --model qwen3 --most 0.1
+omc-open model ask my-net http://127.0.0.1:9641 http://127.0.0.1:9650 my-key.pem .omc/question-1.json "질문" --seller "$seller" --model qwen3 --most 0.1
 ```
 
 선택한 공개 주소나 제시한 모델명이 다르면 질문을 보내기 전에 멈춥니다. 가격 상한을 넘는 새 결제도 거부합니다.
@@ -72,8 +72,8 @@ python3 omc_model.py ask my-net http://127.0.0.1:9641 http://127.0.0.1:9650 my-k
 ### 3. 한 질문이 연구 보상에 얼마나 보탰는지 확인합니다
 
 ```sh
-python3 omc_commons.py report my-net --node http://127.0.0.1:9641 --receipt .omc/question-1.json
-python3 omc_commons.py report my-net --node http://127.0.0.1:9641 --address "$seller"
+omc-open commons report my-net --node http://127.0.0.1:9641 --receipt .omc/question-1.json
+omc-open commons report my-net --node http://127.0.0.1:9641 --address "$seller"
 ```
 
 `--node`는 지정한 동료에게서 더 새로운 블록을 읽고 재검사합니다. 로컬 장부는 수정하지 않습니다.

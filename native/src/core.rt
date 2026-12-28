@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+// Agreement for one node, after Tendermint (arXiv:1807.04938). No threads, clock or network: packets and the time come in, packets go out.
+use crate::base::*;
+use crate::chain::{vote, Chain, MAX_BYTES, MAX_ENTRIES};
+use crate::community;
+use crate::json::{self, arr, n, obj, s, J};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+
+pub const POOL_SECONDS: f64 = 600.0;
+
+pub struct Waiting { pub name: String, pub since: f64, pub work: u64, pub packet: J }
+/// Kind, round and sender.
+pub type Slot = (String, i64, String);
+
+pub struct Core {
+    pub chain: Chain, pub key: Option<PathBuf>, pub me: Option<String>, pub record: Option<PathBuf>, pub pause: f64, pub max_pool: usize,
+    /// Packets to hand to the peers. A vote gets here only after it is on disk.
+    pub out: Vec<J>,
+    pub pool: Vec<Waiting>, pub slow: BTreeMap<String, f64>, pub now: f64, pub behind: bool,
+    pub round: i64, pub step: String, pub locked: (i64, J), pub valid: (i64, J, Vec<J>),
+    pub messages: BTreeMap<Slot, J>, results: HashMap<String, bool>, timer: Option<f64>, last_timer: Option<f64>,
+}
+
+fn slot(kind: &str, round: i64, who: &str) -> Slot { (kind.to_string(), round, who.to_string()) }
+fn body<'a>(p: &'a J, field: &str) -> &'a J { p.get("body").and_then(|b| b.get(field)).unwrap_or(&J::Null) }
+
+impl Core {
+    pub fn new(chain: Chain, key: Option<PathBuf>, record: Option<PathBuf>, pause: f64) -> R<Core> {
+        let me = match &key { Some(k) => Some(address_of(k)?), None => None };
+        let mut c = Core { chain, key, me, record, pause, max_pool: 500, out: Vec::new(), pool: Vec::new(), slow: BTreeMap::new(), now: 0.0, behind: false,
+            round: -1, step: String::from("idle"), locked: (-1, J::Null), valid: (-1, J::Null, Vec::new()), messages: BTreeMap::new(), results: HashMap::new(),
+            timer: None, last_timer: None };
+        let file = match (&c.me, &c.record) { (Some(_), Some(f)) if exists(f) => f.clone(), _ => return Ok(c) };
+        let w = load(&file)?;
+        need(w.is("chain", &c.chain.id) && w.at("me")?.as_str() == c.me.as_deref(), "vote record belongs to another validator")?;
+        let height = w.u64("height")?;
+        need(height <= c.chain.height + 1, "blocks are missing: restore the chain folder before voting again")?;
+        if height == c.chain.height + 1 {
+            let whole = |v: &J| -> R<i64> { v.as_int().map(|i| i as i64).ok_or_else(|| E::Bad(String::from("damaged vote record"))) };
+            let (locked, valid) = (w.arr("locked")?, w.arr("valid")?);
+            need(locked.len() == 2 && valid.len() == 3, "damaged vote record")?;
+            c.round = whole(w.at("round")?)?;
+            c.step = w.str("step")?.to_string();
+            c.locked = (whole(&locked[0])?, locked[1].clone());
+            c.valid = (whole(&valid[0])?, valid[1].clone(), valid[2].as_arr().cloned().unwrap_or_default());
+            for p in w.arr("messages")? {
+                let b = p.at("body")?;
+                c.messages.insert((b.str("kind")?.to_string(), whole(b.at("round")?)?, signer(p)?), p.clone());
+            }
+            c.timer = Some(c.now + c.wait());
+        }
+        Ok(c)
+    }
+    pub fn fresh(&mut self) {
+        self.round = -1;
+        self.step = String::from("idle");
+        self.locked = (-1, J::Null);
+        self.valid = (-1, J::Null, Vec::new()); // round, block and the prevotes that prove it
+        self.messages.clear();
+        self.results.clear();
+        self.timer = None;
+        self.last_timer = None;
+    }
+    fn wait(&self) -> f64 { self.pause * (1.0 + self.round as f64 / 2.0) }
+    pub fn proposer(&self, round: i64) -> String {
+        let v = &self.chain.validators;
+        let seat = vote("leader", &[v.len() as u64, self.chain.height, round.max(0) as u64]).map(|r| r[0] as usize).unwrap_or(0);
+        v[seat].clone()
+    }
+    fn my_turn(&self, round: i64) -> bool { self.me.as_deref() == Some(self.proposer(round).as_str()) }
+
+    fn remember(&self) -> R<()> {
+        let (file, me) = match (&self.record, &self.me) { (Some(f), Some(me)) => (f, me), _ => return Ok(()) };
+        write(file, &obj(vec![("chain", s(&self.chain.id)), ("me", s(me)), ("height", n(self.chain.height + 1)), ("round", J::Int(self.round as i128)), ("step", s(&self.step)),
+            ("locked", arr(vec![J::Int(self.locked.0 as i128), self.locked.1.clone()])),
+            ("valid", arr(vec![J::Int(self.valid.0 as i128), self.valid.1.clone(), arr(self.valid.2.clone())])), ("messages", arr(self.messages.values().cloned().collect()))]))
+    }
+    /// Sign once per kind and round, and store the vote on disk before anyone can see it.
+    fn speak(&mut self, kind: &str, more: Vec<(&str, J)>) -> R<()> {
+        let (me, key) = match (&self.me, &self.key) { (Some(m), Some(k)) => (m.clone(), k.clone()), _ => return Ok(()) };
+        let place = slot(kind, self.round, &me);
+        if self.messages.contains_key(&place) { return Ok(()); }
+        let base = obj(vec![("kind", s(kind)), ("chain", s(&self.chain.id)), ("height", n(self.chain.height + 1)), ("round", J::Int(self.round as i128))]);
+        let packet = sign(base.with(more), &key)?;
+        self.messages.insert(place, packet.clone());
+        self.remember()?;
+        self.out.push(packet);
+        Ok(())
+    }
+    /// None: no answer yet.
+    fn ok(&mut self, block: &J, name: &str) -> Option<bool> {
+        if let Some(v) = self.results.get(name) { return Some(*v); }
+        let verdict = match self.chain.after(block, true) { Ok(_) => true, Err(E::Refused(_)) | Err(E::Bad(_)) => false, Err(_) => return None };
+        self.results.insert(name.to_string(), verdict);
+        Some(verdict)
+    }
+    fn tally(&self, kind: &str, round: i64) -> BTreeMap<Option<String>, u64> {
+        let mut out = BTreeMap::new();
+        for ((k, r, _), p) in &self.messages {
+            if k == kind && *r == round { *out.entry(body(p, "block").as_str().map(|t| t.to_string())).or_insert(0) += 1; }
+        }
+        out
+    }
+    fn votes(&self, kind: &str, round: i64, name: &str) -> Vec<J> {
+        self.messages.iter().filter(|((k, r, _), p)| k == kind && *r == round && body(p, "block").as_str() == Some(name)).map(|(_, p)| p.clone()).collect()
+    }
+    /// The height at which a waiting entry can be used at the earliest that matters.
+    fn soon(&self) -> u64 { self.chain.height + if self.chain.board.is_some() { 1 } else { 2 } }
+
+    /// Take one packet from anyone. True if it is new and worth passing on. Cheap tests come before signatures and Lean.
+    pub fn add(&mut self, packet: &J) -> R<bool> {
+        exact(packet, "body public_key signature", "signed packet")?;
+        let b = packet.at("body")?;
+        need(b.is("chain", &self.chain.id), "packet belongs to another network")?;
+        let kind = b.get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string();
+        if ["seal", "proof", "transfer", "payment", "council"].contains(&kind.as_str()) || self.chain.board.is_some() && community::ACTIONS.contains(&kind.as_str()) {
+            let name = digest("entry", packet);
+            if self.slow.contains_key(&name) || self.pool.iter().any(|w| w.name == name) { return Ok(false); }
+            let work = self.chain.work(packet)?;
+            let mut least = None;
+            if self.pool.len() >= self.max_pool { // when crowded, more work goes first
+                for (i, w) in self.pool.iter().enumerate() { if least.map(|j: usize| w.work < self.pool[j].work).unwrap_or(true) { least = Some(i); } }
+                need(least.map(|j| self.pool[j].work < work).unwrap_or(false), "waiting list is full")?;
+            }
+            self.chain.clone().apply(packet, self.soon(), false)?;
+            if let Some(j) = least { self.pool.remove(j); }
+            self.pool.push(Waiting { name, since: self.now, work, packet: packet.clone() });
+            return Ok(true);
+        }
+        need(["proposal", "prevote", "precommit"].contains(&kind.as_str()) && self.chain.validators.contains(&address(packet.at("public_key")?)?), "unknown packet")?;
+        let who = signer(packet)?;
+        exact(b, if kind == "proposal" { "block chain height kind round valid_round proof" } else { "block chain height kind round" }, &kind)?;
+        let (height, round) = match (b.at("height")?.as_int(), b.at("round")?.as_int()) { (Some(h), Some(r)) => (h, r), _ => return no("bad numbers") };
+        let mine = self.chain.height as i128 + 1;
+        if height != mine {
+            if height > mine { self.behind = true; }
+            return Ok(false);
+        }
+        need(round >= 0 && round <= self.round.max(0) as i128 + 100, "round is too far away")?;
+        let round = round as i64;
+        let block = b.at("block")?;
+        if kind == "proposal" {
+            need(who == self.proposer(round) && block.as_obj().is_some(), "not the proposer of this round")?;
+            let valid = b.at("valid_round")?.as_int().unwrap_or(-2);
+            need(valid >= -1 && valid < round as i128, "bad valid round")?;
+            // A liar may show everyone different votes, so the earlier majority travels with the block.
+            if valid >= 0 { self.chain.majority(b.at("proof")?, "prevote", &digest("block", block), Some(valid as i64))?; }
+        } else { need(*block == J::Null || block.as_str().is_some(), "bad vote")?; }
+        let place = (kind, round, who);
+        if self.messages.contains_key(&place) { return Ok(false); } // the first one counts; a different second one is a double vote
+        self.messages.insert(place, packet.clone());
+        Ok(true)
+    }
+    pub fn start(&mut self, round: i64) -> R<()> {
+        self.round = round;
+        self.step = String::from("propose");
+        self.timer = Some(self.now + self.wait());
+        self.last_timer = None;
+        self.remember()?;
+        if self.my_turn(round) {
+            let block = if self.valid.1 != J::Null { Some(self.valid.1.clone()) } else { self.build()? };
+            if let Some(block) = block { self.speak("proposal", vec![("block", block), ("valid_round", J::Int(self.valid.0 as i128)), ("proof", arr(self.valid.2.clone()))])?; }
+        }
+        Ok(())
+    }
+    fn block_of(&self, entries: &[J]) -> J {
+        obj(vec![("kind", s("block")), ("chain", s(&self.chain.id)), ("height", n(self.chain.height + 1)), ("previous", s(&self.chain.head)), ("entries", arr(entries.to_vec()))])
+    }
+    pub fn build(&mut self) -> R<Option<J>> {
+        let mut next = self.chain.clone();
+        let mut entries: Vec<J> = Vec::new();
+        let mut late: Vec<String> = Vec::new();
+        for w in &self.pool {
+            let mut trial = next.clone();
+            match trial.apply(&w.packet, self.chain.height + 1, true) {
+                Ok(()) => {}
+                Err(E::Slow(_)) => { if self.chain.background.is_none() { late.push(w.name.clone()); } continue; }
+                Err(E::Refused(_)) | Err(E::Bad(_)) => continue, // may become valid later, otherwise it expires
+                Err(other) => return Err(other),
+            }
+            entries.push(w.packet.clone());
+            if entries.len() as u64 > MAX_ENTRIES || json::encode(&self.block_of(&entries)).len() > MAX_BYTES / 2 { entries.pop(); break; }
+            next = trial;
+        }
+        for name in late { self.pool.retain(|w| w.name != name); self.slow.insert(name, self.now); }
+        Ok(if entries.is_empty() { None } else { Some(self.block_of(&entries)) })
+    }
+    pub fn commit(&mut self, sealed: &J) -> R<()> {
+        self.chain.accept(sealed, true)?;
+        self.fresh();
+        self.behind = false;
+        let (chain, soon) = (self.chain.clone(), self.soon());
+        self.pool.retain(|w| !matches!(chain.clone().apply(&w.packet, soon, false), Err(E::Refused(_)) | Err(E::Bad(_))));
+        Ok(())
+    }
+    pub fn tick(&mut self, now: f64) -> R<()> {
+        self.now = now;
+        let old: Vec<String> = self.pool.iter().filter(|w| now - w.since > POOL_SECONDS).map(|w| w.name.clone()).collect();
+        self.pool.retain(|w| now - w.since <= POOL_SECONDS);
+        for name in old { self.slow.insert(name, now); } // others drop it a moment later and must not hand it back
+        self.slow.retain(|_, since| now - *since <= POOL_SECONDS);
+        while self.advance()? {}
+        Ok(())
+    }
+    /// Apply the first rule that fires; false when none does.
+    fn advance(&mut self) -> R<bool> {
+        let r = self.round;
+        let count = self.chain.validators.len() as u64;
+        let mut question = vec![count, (r + 1) as u64, self.me.as_ref().map(|m| self.chain.validators.contains(m)).unwrap_or(false) as u64];
+        let rounds: BTreeSet<i64> = self.messages.keys().map(|k| k.1).collect();
+        for k in rounds {
+            let (mut commits, mut usable) = (0, false);
+            if let Some(p) = self.messages.get(&slot("proposal", k, &self.proposer(k))).cloned() {
+                let candidate = body(&p, "block");
+                let name = digest("block", candidate);
+                commits = *self.tally("precommit", k).get(&Some(name.clone())).unwrap_or(&0);
+                if commits >= self.chain.quorum { usable = self.ok(candidate, &name) == Some(true); }
+            }
+            let senders: BTreeSet<&String> = self.messages.keys().filter(|x| x.1 == k).map(|x| &x.2).collect();
+            question.extend_from_slice(&[k as u64, usable as u64, commits, senders.len() as u64]);
+        }
+        let next = vote("rounds", &question)?;
+        let target = next[1] as i64;
+        match next[0] {
+            0 => return Ok(false),
+            1 => {
+                let p = self.messages.get(&slot("proposal", target, &self.proposer(target))).cloned().unwrap_or(J::Null);
+                let block = body(&p, "block").clone();
+                let votes = self.votes("precommit", target, &digest("block", &block));
+                self.commit(&obj(vec![("block", block), ("commit", arr(votes))]))?;
+                return Ok(true);
+            }
+            2 => { self.start(target)?; return Ok(true); }
+            3 => {
+                if self.messages.is_empty() && self.build()?.is_none() { return Ok(false); }
+                self.start(target)?;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        let p = self.messages.get(&slot("proposal", r, &self.proposer(r))).cloned();
+        let block = p.as_ref().map(|p| body(p, "block").clone()).unwrap_or(J::Null);
+        let name = if p.is_some() { Some(digest("block", &block)) } else { None };
+        let pre = self.tally("prevote", r);
+        let checked = match &name { Some(k) => match self.ok(&block, k) { None => 0, Some(false) => 1, Some(true) => 2 }, None => 0 };
+        let now = self.now;
+        let timer = |t: Option<f64>| -> u64 { match t { None => 0, Some(d) if now >= d => 2, _ => 1 } };
+        let phase = match self.step.as_str() { "propose" => 0, "prevote" => 1, "precommit" => 2, _ => return Err(E::Bad(String::from("damaged voting step"))) };
+        let earlier = p.as_ref().and_then(|p| body(p, "valid_round").as_int()).map(|v| (v + 1) as u64).unwrap_or(0);
+        let agreed = if name.is_some() { *pre.get(&name).unwrap_or(&0) } else { 0 };
+        let precommits: u64 = self.tally("precommit", r).values().sum();
+        let action = vote("advance", &[count, phase, p.is_some() as u64, checked, (timer(self.timer) == 2) as u64, (self.locked.0 + 1) as u64, earlier,
+            (self.locked.1 == block) as u64, agreed, (self.valid.0 < r) as u64, *pre.get(&None).unwrap_or(&0), timer(self.timer), pre.values().sum(),
+            precommits, timer(self.last_timer)])?[0];
+        // The rule selects a transition. Persist the vote before broadcasting it.
+        let chosen = match &name { Some(k) => s(k), None => J::Null };
+        match action {
+            1 | 2 => {
+                self.step = String::from("prevote");
+                self.timer = None;
+                self.speak("prevote", vec![("block", if action == 1 { chosen } else { J::Null })])?;
+                return Ok(true);
+            }
+            3 | 4 => {
+                self.valid = (r, block.clone(), self.votes("prevote", r, name.as_deref().unwrap_or("")));
+                if action == 3 {
+                    self.locked = (r, block);
+                    self.step = String::from("precommit");
+                    self.timer = None;
+                    self.speak("precommit", vec![("block", chosen)])?;
+                } else { self.remember()?; }
+                return Ok(true);
+            }
+            5 => {
+                self.step = String::from("precommit");
+                self.timer = None;
+                self.speak("precommit", vec![("block", J::Null)])?;
+                return Ok(true);
+            }
+            6 => { self.start(r + 1)?; return Ok(true); }
+            _ => {}
+        }
+        if action & 8 != 0 { self.timer = Some(self.now + self.wait()); }
+        if action & 16 != 0 { self.last_timer = Some(self.now + self.wait()); }
+        Ok(false)
+    }
+}

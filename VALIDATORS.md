@@ -7,8 +7,8 @@ the coin is a test coin with no monetary value.*
 
 ## 필요한 것
 
-- 늘 켜 둘 수 있는 Linux 컴퓨터(메모리 4GB 이상, 디스크 4GB 이상), Python 3.10 이상, `curl`, `git`
-  - 나머지는 `./setup.sh`가 준비합니다. 장부 규칙과 OpenSSL을 빌드하므로 C 컴파일러가 필요합니다(Ubuntu: `sudo apt install build-essential perl`).
+- 늘 켜 둘 수 있는 Linux 컴퓨터(메모리 4GB 이상, 디스크 4GB 이상), `curl`, `git`
+  - 나머지는 `./setup.sh`가 준비합니다. 프로그램과 OpenSSL을 빌드하므로 C 컴파일러가 필요합니다(Ubuntu: `sudo apt install build-essential perl`).
   - Ubuntu 24.04처럼 `bwrap`을 막는 컴퓨터에는 Docker가 있어야 합니다. 보안 설정을 낮추지 마세요. ARM 컴퓨터에서도 됩니다.
   - 격리나 Lean이 제대로 안 되면 노드가 켜지지 않고 이유를 보여 줍니다.
 - 다른 검사자가 접속할 수 있는 주소 하나. 인터넷에 직접 여는 것보다 WireGuard 같은 사설망으로 검사자끼리만 잇는 것을 권합니다.
@@ -29,7 +29,7 @@ the coin is a test coin with no monetary value.*
    ```sh
    git clone https://github.com/gj3447/orbital-motion-cloud-open && cd orbital-motion-cloud-open
    ./setup.sh && . .omc/env.sh
-   python3 omc_open.py key validator.pem
+   omc-open key validator.pem
    ```
 
 2. 접속 주소는 이슈에 쓰지 말고 운영자와 따로 주고받습니다.
@@ -37,7 +37,7 @@ the coin is a test coin with no monetary value.*
 
    ```sh
    cp -r networks/open-1 my-node
-   python3 omc_node.py run my-node --key validator.pem --host 내주소 --port 9640 --peer http://다른검사자:9640
+   omc-open node run my-node --key validator.pem --host 내주소 --port 9640 --peer http://다른검사자:9640
    curl http://내주소:9640/status            # height와 head가 다른 검사자와 같으면 됩니다
    ```
 
@@ -54,8 +54,8 @@ the coin is a test coin with no monetary value.*
 새 파일 이름을 쓰세요. 저장소에 포함된 6번 블록은 예시이며 실제 이관 때는 각자 동기화한 노드 폴더를 사용합니다.
 
 ```sh
-python3 omc_node.py handoff-plan networks/open-1 .omc/draft.json
-python3 omc_node.py handoff-check networks/open-1 .omc/draft.json
+omc-open node handoff-plan networks/open-1 .omc/draft.json
+omc-open node handoff-check networks/open-1 .omc/draft.json
 ```
 
 처음 생성한 초안은 현재 명단에 운영자와 장비 정보가 비어 있어 `HOLD`(종료 코드 2)입니다. 형식 오류나 잘못된 서명은 명령이 거부합니다.
@@ -76,7 +76,7 @@ python3 omc_node.py handoff-check networks/open-1 .omc/draft.json
 새 명단에 남는 기존 검사자를 포함해 **다음 네 자리 모두** 같은 계획을 읽습니다. 각자 자기 키와 자기 폴더를 사용합니다. 준비 파일 하나를 만드는 예입니다.
 
 ```sh
-python3 omc_node.py ready my-node .omc/plan.json validator.pem .omc/ready-a.json
+omc-open node ready my-node .omc/plan.json validator.pem .omc/ready-a.json
 ```
 
 이 명령은 각자의 장부, 채택된 증명, 문제 목록과 격리된 Lean 실행을 확인한 뒤 계획에 서명합니다. 의결권은 바뀌지 않습니다. 준비 파일만 서로 전달합니다. 같은 블록을 보도록 이관 시점을 맞추세요. 블록이나 문제 목록, 명단 순서, 운영자·장비 배치가 바뀌면 초안부터 새로 만듭니다.
@@ -85,7 +85,7 @@ python3 omc_node.py ready my-node .omc/plan.json validator.pem .omc/ready-a.json
 
 ```bash
 ready=(--ready .omc/ready-a.json --ready .omc/ready-b.json --ready .omc/ready-c.json --ready .omc/ready-d.json)
-python3 omc_node.py handoff-check my-node .omc/plan.json "${ready[@]}"
+omc-open node handoff-check my-node .omc/plan.json "${ready[@]}"
 ```
 
 `declared_groups`에서 운영자와 장비를 따로 봅니다. `remaining`은 가장 많은 자리를 가진 한 그룹이 빠질 때 남은 표입니다. 단독 확정이나 중단이 가능하거나, 미확인 그룹 또는 서명 누락이 있으면 보류합니다. `PREFLIGHT_OK`는 신고한 배치와 서명이 맞는다는 뜻입니다. 같은 사람이 네 별칭을 쓰거나 같은 전력망·통신망에 의존하는 경우를 프로그램이 알아낼 수 없습니다. 실제 관리 주체와 장애 범위, 새 노드끼리 직접 연결되는지도 별도로 확인해야 합니다.
@@ -96,9 +96,9 @@ python3 omc_node.py handoff-check my-node .omc/plan.json "${ready[@]}"
 
 ```bash
 node=http://127.0.0.1:9640
-python3 omc_node.py approve my-node "$node" validator.pem .omc/yes-1.json --plan .omc/plan.json "${ready[@]}"
+omc-open node approve my-node "$node" validator.pem .omc/yes-1.json --plan .omc/plan.json "${ready[@]}"
 # 제출자가 세 승인 파일을 모은 다음 한 번만 실행
-python3 omc_node.py council my-node "$node" validator.pem .omc/yes-{1,2,3}.json --plan .omc/plan.json "${ready[@]}"
+omc-open node council my-node "$node" validator.pem .omc/yes-{1,2,3}.json --plan .omc/plan.json "${ready[@]}"
 ```
 
 **기존 `open-1`에서** `--plan`은 승인·제출 직전에 적용하는 로컬 검사입니다. 기존 합의 규칙과 호환되며 이전 클라이언트의 직접 승인 경로를 강제로 바꾸지 않습니다. 기존 승인 서명은 망·명단 번호·공개 주소 순서에 묶입니다. 계획 변경 시 이미 나간 승인 파일을 회수할 수 없으므로 이관 중에는 서로 다른 명단을 동시에 승인하지 마세요.
@@ -111,6 +111,6 @@ python3 omc_node.py council my-node "$node" validator.pem .omc/yes-{1,2,3}.json 
 
 ### 어떤 경우까지 확인했나
 
-[로컬 이관 시험](tests/test_node.py)에서는 기존 네 검사자 프로세스가 살아 있을 때 한 자리를 유지하고 세 자리를 새 키로 바꿨습니다. 세 후보가 변경 블록을 받은 뒤에는 기존 네 프로세스와 첫 모델 제공자를 모두 종료했습니다. 새 세 프로세스만으로 다른 제공자에 대한 결제를 확정하고, 첫 공개 증명을 예시로 사용한 새 참여자의 두 번째 증명을 다시 검사했습니다. 첫 결제에서 남은 0.05 tMHC와 다음 결제의 0.01 tMHC가 합쳐져 기본 보상 10 tMHC에 더해졌습니다.
+[로컬 이관 시험](native/src/tests.rt)(`omc-open test --only everything`)에서는 기존 네 검사자 노드가 살아 있을 때 한 자리를 유지하고 세 자리를 새 키로 바꿨습니다. 세 후보가 변경 블록을 받은 뒤에는 기존 네 노드와 첫 모델 제공자를 모두 종료했습니다. 새 세 노드만으로 다른 제공자에 대한 결제를 확정하고, 첫 공개 증명을 예시로 사용한 새 참여자의 두 번째 증명을 다시 검사했습니다. 첫 결제에서 남은 0.05 tMHC와 다음 결제의 0.01 tMHC가 합쳐져 기본 보상 10 tMHC에 더해졌습니다.
 
 서명·합의·Lean 검사는 실제로 실행했고 모델 응답은 시험용으로 고정했습니다. 모두 한 컴퓨터에서 진행했습니다. 실제 독립 운영자, 서로 다른 물리 장비의 내고장성, 모델의 성능 개선을 확인하는 시험은 아닙니다.

@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+// Opt-in rules for new community-v1 test networks. No changes to open-1.
+// Only the locally reviewed task catalogue supplies Lean source. A proposal binds the exact task, public rationale, price,
+// deadline and review round by digest.
+use crate::base::*;
+use crate::chain::Chain;
+use crate::json::{arr, n, obj, opt, s, J};
+use crate::lean::Task;
+use crate::ledger::rule;
+use crate::unicode::{blank, is_printable};
+use std::collections::BTreeMap;
+
+pub const RULES: &str = "community-v1";
+pub const ACTIONS: [&str; 5] = ["nominate", "review", "appeal", "join", "leave"];
+pub const WINDOW: u64 = 10_000;
+
+pub type Votes = BTreeMap<String, (bool, String)>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Call {
+    pub id: String, pub author: String, pub problem: String, pub task_digest: String, pub reward: u64, pub note: String, pub until: u64,
+    pub status: String, pub votes: Votes, pub appeal: Option<(String, String, Votes)>, pub order: Option<u64>, pub mint: Option<u64>, pub pool: Option<u64>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member { pub task: String, pub serial: u64, pub proposal: String, pub until: u64, pub left: bool }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Community { pub calls: BTreeMap<String, Call>, pub members: BTreeMap<String, Member>, pub approved: u64 }
+
+fn check_note(b: &J) -> R<String> {
+    match b.at("note")?.as_str() {
+        Some(t) if !blank(t) && t.chars().count() <= 400 && t.chars().all(is_printable) => Ok(t.to_string()),
+        _ => no("a short public reason is required"),
+    }
+}
+/// Detects exact copies under a new catalogue ID, title, theorem name or price.
+fn problem(t: &Task) -> String {
+    let start = format!("theorem {}", t.name);
+    digest("problem", &arr(vec![s(&t.context), s(t.statement.strip_prefix(&start).unwrap_or(&t.statement))]))
+}
+fn ballots(votes: &Votes) -> J { obj(votes.iter().map(|(k, v)| (k.as_str(), obj(vec![("approve", J::Bool(v.0)), ("note", s(&v.1))]))).collect()) }
+
+impl Call {
+    fn over(&self) -> bool { self.status == "EXPIRED" || self.status == "REJECTED" }
+    pub fn view(&self) -> J {
+        let mut f = vec![("id", s(&self.id)), ("author", s(&self.author)), ("problem", s(&self.problem)), ("task_digest", s(&self.task_digest)), ("reward", n(self.reward)),
+                         ("note", s(&self.note)), ("until", n(self.until)), ("status", s(&self.status)), ("votes", ballots(&self.votes)),
+                         ("appeal", match &self.appeal { Some(a) => obj(vec![("note", s(&a.0)), ("previous", s(&a.1)), ("votes", ballots(&a.2))]), None => J::Null })];
+        for (k, v) in [("order", self.order), ("mint", self.mint), ("pool", self.pool)] { if let Some(v) = v { f.push((k, n(v))); } }
+        obj(f)
+    }
+}
+pub struct Totals { pub pool_reserved: u64, pub pool_available: u64, pub mint_reserved: u64, pub mint_available: u64 }
+
+impl Community {
+    pub fn new() -> Community { Community { calls: BTreeMap::new(), members: BTreeMap::new(), approved: 0 } }
+
+    pub fn totals(&self, c: &Chain) -> R<Totals> {
+        let (mut held, mut issued) = (0u64, 0u64);
+        for p in self.calls.values().filter(|p| p.status == "OPEN") {
+            held = held.saturating_add(p.pool.unwrap_or(0));
+            issued = issued.saturating_add(p.mint.unwrap_or(0));
+        }
+        need(held <= c.commons && c.supply.saturating_add(issued) <= c.cap, "reward budget overcommitted")?;
+        let r = rule("reserve", &[c.commons, held, c.cap, c.supply + issued])?;
+        Ok(Totals { pool_reserved: held, pool_available: r[0], mint_reserved: issued, mint_available: r[1] })
+    }
+    pub fn advance(&mut self, height: u64) {
+        for p in self.calls.values_mut() { if p.status != "SOLVED" && p.status != "EXPIRED" && height > p.until { p.status = String::from("EXPIRED"); } }
+    }
+    /// Ballots from different councils must not be combined.
+    pub fn rotate(&mut self) { for p in self.calls.values_mut() { if p.status == "REVIEW" { p.status = String::from("REJECTED"); } } }
+    pub fn solved(&mut self, task: &str) { if let Some(p) = self.calls.get_mut(task) { p.status = String::from("SOLVED"); } }
+
+    /// Older approved calls have priority, but never block smaller affordable ones.
+    pub fn fund(&mut self, c: &Chain) -> R<()> {
+        let limits = self.totals(c)?;
+        let mut waiting: Vec<(u64, String, u64)> = self.calls.iter().filter(|(_, p)| p.status == "WAITING_FUNDS").map(|(k, p)| (p.order.unwrap_or(0), k.clone(), p.reward)).collect();
+        if waiting.is_empty() { return Ok(()); }
+        waiting.sort();
+        let mut question = vec![limits.pool_available, 0, limits.mint_available, 0];
+        for w in &waiting { question.push(w.2); }
+        let r = rule("reserve", &question)?;
+        for (i, w) in waiting.iter().enumerate() {
+            let (issued, pool) = (r[2 + 2 * i], r[3 + 2 * i]);
+            if issued > 0 || pool > 0 { if let Some(p) = self.calls.get_mut(&w.1) {
+                p.status = String::from("OPEN");
+                p.mint = Some(issued);
+                p.pool = Some(pool);
+            } }
+        }
+        Ok(())
+    }
+    pub fn current(&self, who: &str, height: u64) -> R<Option<(Member, bool)>> {
+        let m = match self.members.get(who) { Some(m) => m.clone(), None => return Ok(None) };
+        let p = self.calls.get(&m.task).ok_or_else(|| E::Bad(String::from("participation without a proposal")))?;
+        let active = vote_consent(&m, p, height)?;
+        Ok(Some((m, active)))
+    }
+    pub fn eligible(&self, who: &str, task: &str, height: u64) -> R<u64> {
+        match self.current(who, height)? { Some((m, true)) if m.task == task => Ok(m.serial), _ => no("no active consent for this task") }
+    }
+
+    /// The caller has taken this board out of `c` and puts it back.
+    pub fn apply(&mut self, c: &Chain, who: &str, b: &J, height: u64) -> R<()> {
+        let kind = b.str("kind")?;
+        if kind == "leave" {
+            exact(b, "chain kind serial work", "leave")?;
+            return match self.members.get_mut(who) {
+                Some(m) if !m.left && b.at("serial")? == &n(m.serial) => { m.left = true; Ok(()) }
+                _ => no("no matching participation"),
+            };
+        }
+        let name = b.get("task").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        let t = match c.tasks.get(&name) { Some(t) if !c.solved.contains_key(&name) => t, _ => return no("unknown or solved task") };
+        if kind == "nominate" {
+            exact(b, "chain kind task task_digest previous reward note work", "nomination")?;
+            let note = check_note(b)?;
+            need(b.is("task_digest", &t.digest), "changed task")?;
+            let reward = b.at("reward")?.as_u64().unwrap_or(0);
+            need(reward > 0 && reward <= c.cap && reward as u128 <= t.reward as u128 * c.unit as u128, "reward must fit the task and supply limits")?;
+            let old = self.calls.get(&name);
+            need(old.map(|p| p.over()).unwrap_or(true), "task already nominated")?;
+            need(b.at("previous")? == &opt(&old.map(|p| p.id.clone())), "stale nomination")?;
+            let identity = problem(t);
+            need(!self.calls.values().any(|x| x.problem == identity && !x.over()), "duplicate problem")?;
+            self.calls.insert(name, Call { id: digest("nomination", &arr(vec![s(who), b.clone()])), author: who.to_string(), problem: identity, task_digest: t.digest.clone(),
+                reward, note, until: height + WINDOW, status: String::from("REVIEW"), votes: Votes::new(), appeal: None, order: None, mint: None, pool: None });
+            return Ok(());
+        }
+        let old = self.current(who, height)?;
+        let next = self.approved + 1;
+        let p = match self.calls.get_mut(&name) { Some(p) if b.is("proposal", &p.id) => p, _ => return no("missing or changed proposal") };
+        if kind == "appeal" {
+            exact(b, "chain kind task proposal note work", "appeal")?;
+            let note = check_note(b)?;
+            need(p.status == "REJECTED" && p.appeal.is_none() && who == p.author, "only the proposer can appeal a rejection once")?;
+            let votes = std::mem::take(&mut p.votes);
+            p.appeal = Some((note, p.id.clone(), votes));
+            p.id = digest("appeal", &arr(vec![s(who), b.clone()]));
+            p.status = String::from("REVIEW");
+        } else if kind == "review" {
+            exact(b, "chain kind task proposal council approve note work", "review")?;
+            let note = check_note(b)?;
+            let approve = match b.at("approve")? { J::Bool(v) if b.at("council")? == &n(c.council) => *v, _ => return no("wrong council or vote") };
+            need(p.status == "REVIEW" && c.validators.iter().any(|v| v == who) && who != p.author && !p.votes.contains_key(who), "ineligible or repeated review")?;
+            p.votes.insert(who.to_string(), (approve, note));
+            let yes = p.votes.values().filter(|v| v.0).count() as u64;
+            let eligible = c.validators.iter().filter(|v| **v != p.author).count() as u64;
+            match rule("review", &[yes, eligible, p.votes.len() as u64, c.quorum])?[0] {
+                1 => { p.status = String::from("WAITING_FUNDS"); p.order = Some(next); self.approved = next; }
+                2 => p.status = String::from("REJECTED"),
+                _ => {}
+            }
+        } else if kind == "join" {
+            exact(b, "chain kind task proposal serial until work", "join")?;
+            need(!old.as_ref().map(|m| m.1).unwrap_or(false), "leave current task first")?;
+            let serial = old.map(|m| m.0.serial + 1).unwrap_or(1);
+            need(b.at("serial")? == &n(serial), "stale consent")?;
+            let until = b.at("until")?.as_u64().unwrap_or(0);
+            need(height < until && until <= p.until, "invalid participation deadline")?;
+            let reviewed = p.votes.contains_key(who) || p.appeal.as_ref().map(|a| a.2.contains_key(who)).unwrap_or(false);
+            need(p.status == "OPEN" && who != p.author && !reviewed, "not funded or conflict of interest")?;
+            let proposal = p.id.clone();
+            self.members.insert(who.to_string(), Member { task: name, serial, proposal, until, left: false });
+        } else { return no("unknown action"); }
+        Ok(())
+    }
+}
+fn vote_consent(m: &Member, p: &Call, height: u64) -> R<bool> {
+    Ok(rule("consent", &[m.left as u64, height, m.until, p.until, (m.proposal == p.id) as u64, (p.status == "OPEN") as u64])?[0] == 1)
+}
+
+pub fn budget(c: &Chain) -> R<Vec<(&'static str, J)>> {
+    let t = match &c.board { Some(b) => b.totals(c)?, None => return Ok(Vec::new()) };
+    Ok(vec![("pool_reserved", n(t.pool_reserved)), ("pool_available", n(t.pool_available)), ("mint_reserved", n(t.mint_reserved)), ("mint_available", n(t.mint_available))])
+}
+pub fn view(c: &Chain, who: Option<&str>) -> R<J> {
+    let board = match &c.board { Some(b) => b, None => return no("requires a community-v1 network") };
+    let calls = obj(board.calls.iter().map(|(k, v)| (k.as_str(), v.view())).collect());
+    let mut f = vec![("network", c.field("network")), ("rules", s(RULES)), ("height", n(c.height)), ("head", s(&c.head)), ("unit", n(c.unit)), ("supply", n(c.supply)),
+                     ("cap", n(c.cap)), ("commons", n(c.commons)), ("quorum", n(c.quorum)), ("calls", calls)];
+    f.extend(budget(c)?);
+    if let Some(who) = who {
+        let consent = match board.current(who, c.height)? {
+            Some((m, active)) => obj(vec![("task", s(&m.task)), ("serial", n(m.serial)), ("proposal", s(&m.proposal)), ("until", n(m.until)), ("left", J::Bool(m.left)), ("active", J::Bool(active))]),
+            None => J::Null,
+        };
+        f.push(("participant", obj(vec![("address", s(who)), ("balance", n(c.balance(who))), ("consent", consent)])));
+    }
+    Ok(obj(f))
+}

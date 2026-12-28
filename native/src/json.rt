@@ -1,0 +1,237 @@
+#![dialect(Rust)]
+// JSON with exact integers. Two programs must derive the same bytes, and so the same digest, from the same value.
+use crate::base::{E, R};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum J { Null, Bool(bool), Int(i128), Float(String), Str(String), Arr(Arc<Vec<J>>), Obj(Arc<BTreeMap<String, J>>) }
+
+pub fn s(text: &str) -> J { J::Str(text.to_string()) }
+pub fn n(number: u64) -> J { J::Int(number as i128) }
+pub fn arr(items: Vec<J>) -> J { J::Arr(Arc::new(items)) }
+pub fn strs(items: &[String]) -> J { arr(items.iter().map(|x| J::Str(x.clone())).collect()) }
+pub fn opt(text: &Option<String>) -> J { match text { Some(t) => s(t), None => J::Null } }
+pub fn obj(fields: Vec<(&str, J)>) -> J { J::Obj(Arc::new(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())) }
+
+impl J {
+    pub fn get(&self, key: &str) -> Option<&J> { match self { J::Obj(m) => m.get(key), _ => None } }
+    pub fn at(&self, key: &str) -> R<&J> { self.get(key).ok_or_else(|| E::Bad(format!("missing {}", key))) }
+    pub fn as_str(&self) -> Option<&str> { match self { J::Str(t) => Some(t.as_str()), _ => None } }
+    pub fn as_int(&self) -> Option<i128> { match self { J::Int(i) => Some(*i), _ => None } }
+    pub fn as_u64(&self) -> Option<u64> { match self { J::Int(i) if *i >= 0 && *i <= u64::MAX as i128 => Some(*i as u64), _ => None } }
+    pub fn as_arr(&self) -> Option<&Vec<J>> { match self { J::Arr(a) => Some(&**a), _ => None } }
+    pub fn as_obj(&self) -> Option<&BTreeMap<String, J>> { match self { J::Obj(m) => Some(&**m), _ => None } }
+    pub fn str(&self, key: &str) -> R<&str> { self.at(key)?.as_str().ok_or_else(|| E::Bad(format!("{} must be text", key))) }
+    pub fn u64(&self, key: &str) -> R<u64> { self.at(key)?.as_u64().ok_or_else(|| E::Bad(format!("{} must be a whole number", key))) }
+    pub fn arr(&self, key: &str) -> R<&Vec<J>> { self.at(key)?.as_arr().ok_or_else(|| E::Bad(format!("{} must be a list", key))) }
+    /// Whether this field holds exactly this text.
+    pub fn is(&self, key: &str, text: &str) -> bool { self.get(key).and_then(|x| x.as_str()) == Some(text) }
+    pub fn with(&self, fields: Vec<(&str, J)>) -> J {
+        let mut m = self.as_obj().cloned().unwrap_or_default();
+        for (k, v) in fields { m.insert(k.to_string(), v); }
+        J::Obj(Arc::new(m))
+    }
+    pub fn without(&self, key: &str) -> J {
+        let mut m = self.as_obj().cloned().unwrap_or_default();
+        m.remove(key);
+        J::Obj(Arc::new(m))
+    }
+    /// Signed and hashed values never contain fractions: two languages may print them differently.
+    pub fn exact_numbers(&self) -> bool {
+        match self {
+            J::Float(_) => false,
+            J::Arr(a) => a.iter().all(|x| x.exact_numbers()),
+            J::Obj(m) => m.values().all(|x| x.exact_numbers()),
+            _ => true,
+        }
+    }
+}
+
+fn quote(out: &mut String, text: &str, ascii: bool) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(c),
+            _ if !ascii && c as u32 >= 32 => out.push(c),
+            _ => {
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units).iter() { out.push_str(&format!("\\u{:04x}", u)); }
+            }
+        }
+    }
+    out.push('"');
+}
+
+// indent None: compact. Some(0): one line with spaces. Some(k): k spaces per level.
+fn put(out: &mut String, v: &J, ascii: bool, indent: Option<usize>, level: usize) {
+    let step = |out: &mut String, level: usize| if let Some(k) = indent {
+        if k > 0 { out.push('\n'); for _ in 0..k * level { out.push(' '); } }
+    };
+    let comma = |out: &mut String| { out.push(','); if indent == Some(0) { out.push(' '); } };
+    match v {
+        J::Null => out.push_str("null"),
+        J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        J::Int(i) => out.push_str(&i.to_string()),
+        J::Float(t) => out.push_str(t),
+        J::Str(t) => quote(out, t, ascii),
+        J::Arr(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 { comma(out); }
+                step(out, level + 1);
+                put(out, x, ascii, indent, level + 1);
+            }
+            if !a.is_empty() { step(out, level); }
+            out.push(']');
+        }
+        J::Obj(m) => {
+            out.push('{');
+            for (i, (k, x)) in m.iter().enumerate() {
+                if i > 0 { comma(out); }
+                step(out, level + 1);
+                quote(out, k, ascii);
+                out.push_str(if indent.is_some() { ": " } else { ":" });
+                put(out, x, ascii, indent, level + 1);
+            }
+            if !m.is_empty() { step(out, level); }
+            out.push('}');
+        }
+    }
+}
+
+/// The one form that is hashed, signed and sent.
+pub fn encode(v: &J) -> String { let mut out = String::new(); put(&mut out, v, true, None, 0); out }
+pub fn pretty(v: &J, indent: usize) -> String { let mut out = String::new(); put(&mut out, v, true, Some(indent), 0); out }
+pub fn readable(v: &J, indent: usize) -> String { let mut out = String::new(); put(&mut out, v, false, Some(indent), 0); out }
+
+struct Reader<'a> { t: &'a [u8], at: usize }
+
+fn bad<T>(why: &str) -> R<T> { Err(E::Bad(format!("invalid JSON: {}", why))) }
+
+impl<'a> Reader<'a> {
+    fn space(&mut self) { while self.at < self.t.len() && matches!(self.t[self.at], b' ' | b'\t' | b'\n' | b'\r') { self.at += 1; } }
+    fn peek(&self) -> u8 { if self.at < self.t.len() { self.t[self.at] } else { 0 } }
+    fn word(&mut self, w: &str, v: J) -> R<J> {
+        if self.t[self.at..].starts_with(w.as_bytes()) { self.at += w.len(); Ok(v) } else { bad("unknown word") }
+    }
+    fn value(&mut self, depth: usize) -> R<J> {
+        if depth > 100 { return bad("too deep"); }
+        self.space();
+        match self.peek() {
+            b'{' => {
+                self.at += 1;
+                let mut m = BTreeMap::new();
+                self.space();
+                if self.peek() == b'}' { self.at += 1; return Ok(J::Obj(Arc::new(m))); }
+                loop {
+                    self.space();
+                    if self.peek() != b'"' { return bad("a name is missing"); }
+                    let k = self.text()?;
+                    self.space();
+                    if self.peek() != b':' { return bad("a colon is missing"); }
+                    self.at += 1;
+                    let v = self.value(depth + 1)?;
+                    if m.insert(k, v).is_some() { return bad("repeated name"); }
+                    self.space();
+                    match self.peek() { b',' => self.at += 1, b'}' => { self.at += 1; return Ok(J::Obj(Arc::new(m))); } _ => return bad("unfinished object") }
+                }
+            }
+            b'[' => {
+                self.at += 1;
+                let mut a = Vec::new();
+                self.space();
+                if self.peek() == b']' { self.at += 1; return Ok(arr(a)); }
+                loop {
+                    a.push(self.value(depth + 1)?);
+                    self.space();
+                    match self.peek() { b',' => self.at += 1, b']' => { self.at += 1; return Ok(arr(a)); } _ => return bad("unfinished list") }
+                }
+            }
+            b'"' => Ok(J::Str(self.text()?)),
+            b't' => self.word("true", J::Bool(true)),
+            b'f' => self.word("false", J::Bool(false)),
+            b'n' => self.word("null", J::Null),
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => bad("unexpected character"),
+        }
+    }
+    fn digits(&mut self) -> usize { let from = self.at; while self.peek().is_ascii_digit() { self.at += 1; } self.at - from }
+    fn number(&mut self) -> R<J> {
+        let from = self.at;
+        if self.peek() == b'-' { self.at += 1; }
+        let first = self.peek();
+        let count = self.digits();
+        if count == 0 || (first == b'0' && count > 1) { return bad("wrong number"); }
+        let mut whole = true;
+        if self.peek() == b'.' { self.at += 1; whole = false; if self.digits() == 0 { return bad("wrong number"); } }
+        if matches!(self.peek(), b'e' | b'E') {
+            self.at += 1;
+            whole = false;
+            if matches!(self.peek(), b'+' | b'-') { self.at += 1; }
+            if self.digits() == 0 { return bad("wrong number"); }
+        }
+        let text = std::str::from_utf8(&self.t[from..self.at]).unwrap_or("0").to_string();
+        if whole { if let Ok(i) = text.parse::<i128>() { return Ok(J::Int(i)); } }
+        Ok(J::Float(text))
+    }
+    fn hex4(&mut self) -> R<u32> {
+        if self.at + 4 > self.t.len() { return bad("wrong escape"); }
+        let mut v = 0u32;
+        for _ in 0..4 {
+            match (self.t[self.at] as char).to_digit(16) { Some(d) => v = v * 16 + d, None => return bad("wrong escape") }
+            self.at += 1;
+        }
+        Ok(v)
+    }
+    fn text(&mut self) -> R<String> {
+        self.at += 1;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            if self.at >= self.t.len() { return bad("unfinished text"); }
+            let c = self.t[self.at];
+            self.at += 1;
+            let made = match c {
+                b'"' => return String::from_utf8(out).map_err(|_| E::Bad(String::from("text is not UTF-8"))),
+                b'\\' => {
+                    let e = self.peek();
+                    self.at += 1;
+                    match e {
+                        b'"' | b'\\' | b'/' => e as char,
+                        b'n' => '\n', b't' => '\t', b'r' => '\r', b'b' => '\u{8}', b'f' => '\u{c}',
+                        b'u' => {
+                            let mut v = self.hex4()?;
+                            if v >= 0xd800 && v < 0xdc00 && self.t[self.at..].starts_with(b"\\u") {
+                                self.at += 2;
+                                let low = self.hex4()?;
+                                if low < 0xdc00 || low > 0xdfff { return bad("half a character"); }
+                                v = 0x10000 + (v - 0xd800) * 1024 + (low - 0xdc00);
+                            }
+                            match char::from_u32(v) { Some(c) => c, None => return bad("half a character") }
+                        }
+                        _ => return bad("wrong escape"),
+                    }
+                }
+                0..=31 => return bad("control character"),
+                _ => { out.push(c); continue; }
+            };
+            let mut room = [0u8; 4];
+            out.extend_from_slice(made.encode_utf8(&mut room).as_bytes());
+        }
+    }
+}
+
+pub fn parse(text: &[u8]) -> R<J> {
+    let mut r = Reader { t: text, at: 0 };
+    let v = r.value(0)?;
+    r.space();
+    if r.at != text.len() { return bad("extra text"); }
+    Ok(v)
+}

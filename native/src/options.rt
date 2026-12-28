@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+// Command-line words against a small description:
+// "folder" one word, "question?" optional, "files+" one or more, "--peer*" repeatable, "--key=" optional, "--head:" required, "--new-key" switch.
+use crate::base::{E, R};
+use std::collections::BTreeMap;
+
+pub struct Args { got: BTreeMap<String, Vec<String>> }
+
+impl Args {
+    pub fn read(spec: &str, given: &[String]) -> Result<Args, String> {
+        let words: Vec<&str> = spec.split_whitespace().collect();
+        let bare = |w: &str| w.trim_start_matches("--").trim_end_matches(|c| matches!(c, '*' | '=' | ':' | '?' | '+')).to_string();
+        let mut got: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut loose: Vec<String> = Vec::new();
+        let (mut i, mut plain) = (0, false);
+        while i < given.len() {
+            let g = &given[i];
+            i += 1;
+            if plain || !g.starts_with("--") { loose.push(g.clone()); continue; }
+            if g == "--" { plain = true; continue; }
+            let (name, inline) = match g[2..].split_once('=') { Some((k, v)) => (k.to_string(), Some(v.to_string())), None => (g[2..].to_string(), None) };
+            let w = match words.iter().find(|w| w.starts_with("--") && bare(w) == name) { Some(w) => *w, None => return Err(format!("unknown option --{}", name)) };
+            let repeat = w.ends_with('*');
+            let value = if repeat || w.ends_with('=') || w.ends_with(':') {
+                match inline {
+                    Some(v) => v,
+                    None => { if i >= given.len() { return Err(format!("--{} needs a value", name)); } i += 1; given[i - 1].clone() }
+                }
+            } else { if inline.is_some() { return Err(format!("--{} takes no value", name)); } String::from("yes") };
+            let list = got.entry(name.clone()).or_insert_with(Vec::new);
+            if !repeat && !list.is_empty() { return Err(format!("--{} was given twice", name)); }
+            list.push(value);
+        }
+        let mut next = loose.into_iter();
+        for w in &words {
+            let name = bare(w);
+            if w.starts_with("--") {
+                if w.ends_with(':') && !got.contains_key(&name) { return Err(format!("--{} is missing", name)); }
+                continue;
+            }
+            if w.ends_with('+') {
+                let all: Vec<String> = next.by_ref().collect();
+                if all.is_empty() { return Err(format!("{} is missing", name)); }
+                got.insert(name, all);
+                continue;
+            }
+            match next.next() {
+                Some(v) => { got.insert(name, vec![v]); }
+                None => if !w.ends_with('?') { return Err(format!("{} is missing", name)); },
+            }
+        }
+        match next.next() { Some(x) => Err(format!("unexpected word: {}", x)), None => Ok(Args { got }) }
+    }
+    pub fn all(&self, name: &str) -> &[String] { match self.got.get(name) { Some(v) => v.as_slice(), None => &[] } }
+    pub fn get(&self, name: &str) -> Option<&str> { self.got.get(name).and_then(|v| v.first()).map(|v| v.as_str()) }
+    pub fn one(&self, name: &str) -> &str { self.get(name).unwrap_or("") }
+    pub fn flag(&self, name: &str) -> bool { self.got.contains_key(name) }
+    pub fn number(&self, name: &str, usual: u64) -> R<u64> {
+        match self.get(name) { Some(t) => t.parse::<u64>().map_err(|_| E::Refused(format!("{} must be a whole number", name))), None => Ok(usual) }
+    }
+}

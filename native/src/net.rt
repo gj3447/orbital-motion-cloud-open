@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+// Plain HTTP between nodes. Every visitor is limited in connections, time and size.
+use crate::base::*;
+use crate::chain::MAX_BYTES;
+use crate::json::{self, obj, s, J};
+use crate::lean::curl;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub struct Request { pub get: bool, pub path: String, pub from: String, pub body: Vec<u8> }
+pub type Reply = (u16, String);
+pub trait Service: Send + Sync {
+    /// Largest body accepted at this path; None refuses it unread.
+    fn limit(&self, path: &str) -> Option<usize>;
+    fn answer(&self, q: &Request) -> Reply;
+}
+pub fn trouble(code: u16, why: &str) -> Reply { (code, json::encode(&obj(vec![("error", s(why))]))) }
+
+pub struct Stop { flag: AtomicU32 }
+impl Stop {
+    pub fn new() -> Arc<Stop> { Arc::new(Stop { flag: AtomicU32::new(0) }) }
+    pub fn set(&self) { self.flag.store(1, Ordering::SeqCst); }
+    pub fn on(&self) -> bool { self.flag.load(Ordering::SeqCst) == 1 }
+}
+
+const VISIT: Duration = Duration::from_secs(30);
+
+fn read_some(stream: &mut TcpStream, end: Instant, data: &mut Vec<u8>) -> Option<()> {
+    let left = end.checked_duration_since(Instant::now())?;
+    if left < Duration::from_millis(1) { return None; }
+    stream.set_read_timeout(Some(left.min(Duration::from_secs(10)))).ok()?;
+    let mut room = [0u8; 16384];
+    let got = stream.read(&mut room).ok()?;
+    if got == 0 { return None; }
+    data.extend_from_slice(&room[..got]);
+    Some(())
+}
+fn head_end(data: &[u8], from: usize) -> Option<usize> { data[from..].windows(4).position(|w| w == b"\r\n\r\n").map(|i| from + i + 4) }
+
+fn visit(service: &Arc<dyn Service>, stream: &mut TcpStream, from: &str) -> Option<()> {
+    let end = Instant::now() + VISIT;
+    let mut data = Vec::new();
+    let start = loop {
+        let from = data.len().saturating_sub(3);
+        read_some(stream, end, &mut data)?;
+        if let Some(i) = head_end(&data, from) { break i; }
+        if data.len() > 32768 { return None; }
+    };
+    let head = String::from_utf8_lossy(&data[..start]).into_owned();
+    let mut lines = head.split("\r\n");
+    let first: Vec<&str> = lines.next()?.split(' ').collect();
+    if first.len() != 3 { return None; }
+    let mut size: Option<usize> = Some(0);
+    for l in lines { if let Some((k, v)) = l.split_once(':') {
+        if k.eq_ignore_ascii_case("content-length") { size = if v.trim().bytes().all(|c| c.is_ascii_digit()) { v.trim().parse::<usize>().ok() } else { None }; }
+    } }
+    let mut q = Request { get: first[0] == "GET", path: first[1].to_string(), from: from.to_string(), body: Vec::new() };
+    let reply = if q.get { service.answer(&q) } else {
+        match (first[0] == "POST", service.limit(&q.path), size) {
+            (true, Some(most), Some(size)) if size <= most => {
+                let mut body = data[start..].to_vec();
+                while body.len() < size { read_some(stream, end, &mut body)?; }
+                body.truncate(size);
+                q.body = body;
+                service.answer(&q)
+            }
+            _ => trouble(400, "bad request"),
+        }
+    };
+    let mut out = format!("HTTP/1.0 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.0, if reply.0 < 300 { "OK" } else { "Refused" }, reply.1.len()).into_bytes();
+    out.extend_from_slice(reply.1.as_bytes());
+    let end = Instant::now() + VISIT; // a slow answer from Lean or a model does not eat the time to send it
+    let mut sent = 0;
+    while sent < out.len() {
+        let left = end.checked_duration_since(Instant::now())?;
+        stream.set_write_timeout(Some(left.max(Duration::from_millis(1)).min(Duration::from_secs(10)))).ok()?;
+        let k = stream.write(&out[sent..]).ok()?;
+        if k == 0 { return None; }
+        sent += k;
+    }
+    let _ = stream.flush();
+    Some(())
+}
+
+/// Serve in the background; returns the address really used (port 0 picks a free one).
+pub fn serve(host: &str, port: u16, service: Arc<dyn Service>, stop: Arc<Stop>) -> R<SocketAddr> {
+    let at = resolve(host, port)?;
+    let listener = TcpListener::bind(at).map_err(|e| E::Io(format!("cannot listen on {}: {}", at, e)))?;
+    let used = listener.local_addr()?;
+    let open: Arc<Mutex<HashMap<String, u32>>> = Arc::new(Mutex::new(HashMap::new()));
+    std::thread::spawn(move || loop {
+        let (mut stream, peer) = match listener.accept() { Ok(x) => x, Err(_) => { std::thread::sleep(Duration::from_millis(50)); continue; } };
+        if stop.on() { return; }
+        let from = peer.ip().to_string();
+        { // few connections per computer and in total
+            let mut open = open.lock().unwrap();
+            if *open.get(&from).unwrap_or(&0) >= 32 || open.values().sum::<u32>() >= 256 { continue; }
+            *open.entry(from.clone()).or_insert(0) += 1;
+        }
+        let (service, open) = (service.clone(), open.clone());
+        std::thread::spawn(move || {
+            let _ = visit(&service, &mut stream, &from);
+            let mut open = open.lock().unwrap();
+            let left = open.get(&from).copied().unwrap_or(1) - 1;
+            if left == 0 { open.remove(&from); } else { open.insert(from, left); }
+        });
+    });
+    Ok(used)
+}
+/// Wake a listener that waits for its next visitor, so that it sees the stop flag.
+pub fn wake(at: SocketAddr) { let _ = TcpStream::connect_timeout(&at, Duration::from_secs(1)); }
+
+fn resolve(host: &str, port: u16) -> R<SocketAddr> {
+    let name = if host.contains(':') && !host.starts_with('[') { format!("[{}]:{}", host, port) } else { format!("{}:{}", host, port) };
+    name.to_socket_addrs()?.next().ok_or_else(|| E::Io(format!("unknown address {}", host)))
+}
+
+pub fn fetch(url: &str, value: Option<&J>, seconds: u64) -> R<J> {
+    let data = value.map(json::encode);
+    let (code, raw) = match url.strip_prefix("http://") {
+        Some(rest) => plain(rest, data.as_deref(), seconds)?,
+        None if url.starts_with("https://") => curl(url, &[String::from("Content-Type: application/json")], data.as_deref(), seconds)?,
+        None => return Err(E::Bad(format!("not a web address: {}", url))),
+    };
+    need(raw.len() <= MAX_BYTES, "answer is too large")?;
+    if code < 200 || code >= 300 { return Err(E::Http(code, head(&String::from_utf8_lossy(&raw), 500))); }
+    json::parse(&raw)
+}
+fn plain(rest: &str, data: Option<&str>, seconds: u64) -> R<(u16, Vec<u8>)> {
+    let (place, path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
+    let colon = place.rfind(':').filter(|i| !place[*i..].contains(']'));
+    let (host, port) = match colon { Some(i) => (&place[..i], place[i + 1..].parse::<u16>().map_err(|_| E::Bad(String::from("bad port")))?), None => (place, 80) };
+    let limit = Duration::from_secs(seconds);
+    let mut stream = TcpStream::connect_timeout(&resolve(host, port)?, limit)?;
+    stream.set_read_timeout(Some(limit))?;
+    stream.set_write_timeout(Some(limit))?;
+    let ask = match data {
+        Some(d) => format!("POST {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", path, place, d.len(), d),
+        None => format!("GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n", path, place),
+    };
+    // A refusal may arrive before everything is sent; then the answer still counts.
+    let sent = stream.write_all(ask.as_bytes());
+    let mut raw = Vec::new();
+    let got = stream.take(MAX_BYTES as u64 + 40_000).read_to_end(&mut raw);
+    let start = match head_end(&raw, 0) { Some(i) => i, None => { sent?; got?; return Err(E::Io(String::from("broken answer"))); } };
+    let head = String::from_utf8_lossy(&raw[..start]).into_owned();
+    let code = head.split(' ').nth(1).and_then(|c| c.parse::<u16>().ok()).ok_or_else(|| E::Io(String::from("broken answer")))?;
+    let size = head.split("\r\n").filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok());
+    let body = raw[start..].to_vec();
+    if let Some(size) = size { if body.len() < size { return Err(E::Io(String::from("the answer was cut off"))); } }
+    Ok((code, body))
+}

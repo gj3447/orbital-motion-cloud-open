@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+// Pay coins for answers from a model that another participant runs, or offer your own model.
+// Each question is paid by one signed payment that names the question's hash. The provider reads your question, and nobody can
+// verify that the answer came from the promised model, so pay little per question and send nothing secret.
+use crate::base::*;
+use crate::chain::{entry, Chain, MAX_BYTES};
+use crate::json::{self, arr, n, obj, s, J};
+use crate::lean;
+use crate::net::{self, fetch, trouble, Reply, Request, Service, Stop};
+use crate::node::{follow, submit, Out};
+use crate::options::Args;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_QUESTION: usize = 16000;
+const MAX_REQUEST: usize = 200_000;
+const ROOM: u32 = 16;
+pub type Ask = Arc<dyn Fn(&str) -> R<String> + Send + Sync>;
+
+pub struct Book { pub chain: Chain, pub paid: HashMap<String, u64> }
+pub struct Turn { pub answers: HashMap<String, J>, order: VecDeque<String>, pub remaining: Option<u64>, pub deadline: Option<Instant>, pub ask: Ask }
+pub struct Provider { pub me: String, key: PathBuf, node: String, id: String, price: u64, model: String, offer: J, pub book: Mutex<Book>, pub turn: Mutex<Turn>, busy: AtomicU32, pub most: usize }
+
+pub fn question(q: &str, salt: &str) -> String { digest("question", &arr(vec![s(q), s(salt)])) }
+
+fn notice(me: &str, paid: &mut HashMap<String, u64>, block: &J) -> R<()> {
+    for e in block.arr("entries")? {
+        let b = e.at("body")?;
+        if b.is("kind", "payment") && b.is("to", me) { paid.insert(digest("payment", e), b.u64("amount")?); }
+    }
+    Ok(())
+}
+
+impl Provider {
+    pub fn new(folder: &Path, node: &str, key: &Path, price: &str, model: &str, ask: Ask, calls: Option<u64>, minutes: Option<u64>) -> R<Provider> {
+        let me = address_of(key)?;
+        let mut paid = HashMap::new();
+        let chain = Chain::read(folder, lean::tasks(&root())?, false, &mut |_, block| notice(&me, &mut paid, block))?;
+        need(chain.bits > 0, "this network has no payments")?;
+        need(calls != Some(0), "choose a positive call budget")?;
+        need(minutes != Some(0), "choose a positive time window")?;
+        let price = coins(price, chain.unit)?;
+        let offer = sign(obj(vec![("kind", s("offer")), ("chain", s(&chain.id)), ("model", s(model)), ("price", n(price))]), key)?;
+        Ok(Provider { me, key: key.to_path_buf(), node: node.trim_end_matches('/').to_string(), id: chain.id.clone(), price, model: model.to_string(), offer,
+            book: Mutex::new(Book { chain, paid }), busy: AtomicU32::new(0), most: MAX_BYTES,
+            turn: Mutex::new(Turn { answers: HashMap::new(), order: VecDeque::new(), remaining: calls, deadline: minutes.map(|m| Instant::now() + Duration::from_secs(60 * m)), ask }) })
+    }
+    fn catch_up(&self) -> R<()> {
+        let mut guard = self.book.lock().unwrap();
+        let book = &mut *guard;
+        let (chain, paid) = (&mut book.chain, &mut book.paid);
+        follow(chain, &self.node, &mut |_, block| notice(&self.me, paid, block))
+    }
+    fn paid(&self, bill: &str) -> Option<u64> { self.book.lock().unwrap().paid.get(bill).copied() }
+
+    fn think(&self, q: &str, memo: &str) -> R<J> {
+        let mut turn = self.turn.lock().unwrap(); // one question at a time
+        if let Some(a) = turn.answers.get(memo) { return Ok(a.clone()); }
+        need(turn.deadline.map(|d| Instant::now() < d).unwrap_or(true), "provider window ended")?;
+        if let Some(left) = turn.remaining {
+            need(left > 0, "provider call budget exhausted")?;
+            turn.remaining = Some(left - 1);
+        }
+        let text = (turn.ask)(q)?;
+        need(!text.trim().is_empty(), "model returned no answer")?;
+        let reply = sign(obj(vec![("kind", s("answer")), ("chain", s(&self.id)), ("memo", s(memo)), ("model", s(&self.model)), ("answer", s(&text))]), &self.key)?;
+        need(json::encode(&reply).len() <= self.most, "signed answer too large to deliver")?;
+        turn.answers.insert(memo.to_string(), reply.clone());
+        turn.order.push_back(memo.to_string());
+        if turn.order.len() > 1000 { if let Some(old) = turn.order.pop_front() { turn.answers.remove(&old); } }
+        Ok(reply)
+    }
+    pub fn answer(&self, request: &J) -> R<J> {
+        exact(request, "payment question salt", "request")?;
+        let (q, salt) = match (request.at("question")?.as_str(), request.at("salt")?.as_str()) {
+            (Some(q), Some(k)) if !q.is_empty() && q.chars().count() <= MAX_QUESTION && k.chars().count() <= 200 => (q, k),
+            _ => return no("bad question"),
+        };
+        let payment = request.at("payment")?;
+        let (memo, b) = (question(q, salt), payment.at("body")?);
+        need(b.is("kind", "payment") && b.is("to", &self.me) && b.is("memo", &memo), "payment is for something else")?;
+        need(b.get("amount").and_then(|a| a.as_u64()).unwrap_or(0) >= self.price, "payment is below the price")?;
+        let bill = digest("payment", payment);
+        self.catch_up()?;
+        if self.paid(&bill).is_none() { // do not wait for a payment that cannot succeed
+            let mut trial = self.book.lock().unwrap().chain.clone();
+            let height = trial.height + 1;
+            trial.apply(payment, height, false)?;
+        }
+        let answer = self.think(q, &memo)?; // the answer comes first: a model that fails costs the asker nothing
+        if self.paid(&bill).is_none() { submit(&self.node, payment)?; }
+        for _ in 0..120 {
+            self.catch_up()?;
+            if self.paid(&bill).is_some() { break; }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        need(self.paid(&bill).unwrap_or(0) >= self.price, "the payment did not reach a block in time; ask again with the same file")?;
+        Ok(answer)
+    }
+}
+impl Service for Provider {
+    fn limit(&self, path: &str) -> Option<usize> { if path == "/ask" { Some(MAX_REQUEST) } else { None } }
+    fn answer(&self, q: &Request) -> Reply {
+        if q.get { return if q.path == "/offer" { (200, json::encode(&self.offer)) } else { trouble(404, "not found") }; }
+        if self.busy.fetch_add(1, Ordering::SeqCst) >= ROOM { self.busy.fetch_sub(1, Ordering::SeqCst); return trouble(503, "busy, ask again with the same file"); }
+        let reply = match json::parse(&q.body).and_then(|r| Provider::answer(self, &r)) {
+            Ok(a) => (200, json::encode(&a)),
+            Err(E::Refused(w)) | Err(E::Slow(w)) => trouble(402, &head(&w, 300)),
+            Err(_) => trouble(502, "no answer now; ask again with the same file"),
+        };
+        self.busy.fetch_sub(1, Ordering::SeqCst);
+        reply
+    }
+}
+
+pub struct Offer { pub url: String, pub seller: String, pub model: String, pub price: u64, pub share: u64 }
+/// Check a provider's signed terms, without sending a question or using a private key.
+pub fn read_offer(c: &Chain, provider: &str) -> R<Offer> {
+    need(c.bits > 0, "this network has no payments")?;
+    let offer = fetch(&format!("{}/offer", provider.trim_end_matches('/')), None, 5)?;
+    let who = signer(&offer)?;
+    let b = offer.at("body")?;
+    exact(b, "chain kind model price", "offer")?;
+    need(b.is("kind", "offer") && b.is("chain", &c.id), "offer is for another network")?;
+    let price = b.at("price")?.as_u64().unwrap_or(0);
+    need(price > 0 && price <= c.cap, "bad price")?;
+    let model = b.at("model")?.as_str().unwrap_or("").to_string();
+    need(!model.trim().is_empty(), "missing model name")?;
+    Ok(Offer { url: provider.to_string(), seller: who, model, price, share: c.research_share(price)? })
+}
+pub fn offers(folder: &Path, providers: &[String]) -> R<J> {
+    let c = Chain::open(folder, false)?;
+    let (mut valid, mut refused, mut seen): (Vec<Offer>, Vec<J>, Vec<&String>) = (Vec::new(), Vec::new(), Vec::new());
+    for url in providers {
+        if seen.contains(&url) { continue; }
+        seen.push(url);
+        match read_offer(&c, url) { Ok(o) => valid.push(o), Err(why) => refused.push(obj(vec![("url", s(url)), ("reason", s(&head(&why.to_string(), 300)))])) }
+    }
+    valid.sort_by_key(|o| o.price);
+    let rows = valid.iter().map(|o| obj(vec![("url", s(&o.url)), ("seller", s(&o.seller)), ("model", s(&o.model)), ("price", n(o.price)), ("research_share", n(o.share)), ("provider_share", n(o.price - o.share))])).collect();
+    Ok(obj(vec![("network_id", s(&c.id)), ("unit", n(c.unit)), ("coin", c.field("coin")), ("offers", arr(rows)), ("refused", arr(refused))]))
+}
+
+pub struct Buy<'a> { pub folder: &'a Path, pub node: &'a str, pub provider: &'a str, pub key: &'a Path, pub question: Option<&'a str>, pub most: &'a str, pub receipt: &'a Path, pub seller: Option<&'a str>, pub model: Option<&'a str> }
+
+/// Publish the complete request once, before any bill can be submitted.
+pub fn save_receipt(path: &Path, request: &J) -> R<()> { publish(path, &format!("{}\n", json::encode(request)), "receipt already created; check it before retrying") }
+
+/// Pay for one question. The receipt is written before paying, so a lost answer can be fetched again.
+pub fn ask(x: &Buy<'_>) -> R<String> {
+    let mut c = Chain::open(x.folder, false)?;
+    let provider = x.provider.trim_end_matches('/');
+    let offer = read_offer(&c, provider)?;
+    need(x.seller.map(|k| k == offer.seller).unwrap_or(true), "different provider key")?;
+    need(x.model.map(|m| m == offer.model).unwrap_or(true), "different offered model")?;
+    let most = coins(x.most, c.unit)?;
+    let request = if exists(x.receipt) {
+        let r = load(x.receipt)?;
+        exact(&r, "payment question salt", "receipt")?;
+        let prior = r.at("payment")?.at("body")?;
+        need(signer(r.at("payment")?)? == address_of(x.key)?, "this is not your receipt")?;
+        need(prior.is("kind", "payment") && prior.is("memo", &question(r.str("question")?, r.str("salt")?)), "receipt does not match the question")?;
+        need(prior.is("to", &offer.seller) && prior.is("chain", &c.id), "receipt is for another provider or network")?;
+        need(x.question.map(|q| r.is("question", q)).unwrap_or(true), "use a new receipt for a different question")?;
+        need(prior.u64("amount")? <= most, "receipt is above your limit")?;
+        r
+    } else {
+        let q = x.question.unwrap_or("");
+        need(!q.is_empty() && q.chars().count() <= MAX_QUESTION, "write a question within the size limit")?;
+        if offer.price > most { return Err(E::Refused(format!("price {} is above your limit", amount(offer.price, c.unit)))); }
+        follow(&mut c, x.node.trim_end_matches('/'), &mut |_, _| Ok(()))?;
+        let (me, salt) = (address_of(x.key)?, token()?);
+        need(c.balance(&me) >= offer.price, "not enough coins")?;
+        let payment = entry(&c, x.key, obj(vec![("kind", s("payment")), ("to", s(&offer.seller)), ("amount", n(offer.price)), ("nonce", n(c.nonce(&me) + 1)), ("memo", s(&question(q, &salt)))]))?;
+        let r = obj(vec![("question", s(q)), ("salt", s(&salt)), ("payment", payment)]);
+        need(json::encode(&r).len() <= MAX_REQUEST, "encoded question too large")?;
+        save_receipt(x.receipt, &r)?;
+        r
+    };
+    let reply = fetch(&format!("{}/ask", provider), Some(&request), 400)?;
+    let a = reply.at("body")?;
+    exact(a, "answer chain kind memo model", "answer")?;
+    let memo = request.at("payment")?.at("body")?.str("memo")?;
+    need(signer(&reply)? == offer.seller && a.is("memo", memo) && a.is("chain", &c.id), "answer is not from this provider")?;
+    need(a.is("kind", "answer") && a.is("model", &offer.model), "signed model label differs from offer")?;
+    let text = a.at("answer")?.as_str().unwrap_or("").to_string();
+    need(!text.trim().is_empty(), "empty response")?;
+    Ok(text)
+}
+
+/// Serve in the background and return the address.
+pub fn open_shop(p: Arc<Provider>, host: &str, port: u16, stop: Arc<Stop>) -> R<std::net::SocketAddr> { net::serve(host, port, p, stop) }
+
+pub fn command(what: &str, a: &Args, out: Out<'_>) -> R<i32> {
+    let folder = PathBuf::from(a.one("folder"));
+    match what {
+        "offers" => {
+            let r = offers(&folder, a.all("providers"))?;
+            out(&json::pretty(&r, 2));
+            return Ok(if r.arr("offers")?.is_empty() { 1 } else { 0 });
+        }
+        "ask" => {
+            let x = Buy { folder: &folder, node: a.one("node"), provider: a.one("provider"), key: Path::new(a.one("key")), question: a.get("question"), most: a.get("most").unwrap_or("0.1"),
+                          receipt: Path::new(a.one("receipt")), seller: a.get("seller"), model: a.get("model") };
+            out(&ask(&x)?);
+        }
+        _ => {
+            let some = |k: &str| -> R<Option<u64>> { if a.flag(k) { Ok(Some(a.number(k, 0)?)) } else { Ok(None) } };
+            let name = env("OMC_MODEL").unwrap_or_else(|| String::from("qwen3"));
+            let p = Provider::new(&folder, a.one("node"), Path::new(a.one("key")), a.get("price").unwrap_or("0.1"), &name, Arc::new(|q: &str| lean::ask_model(q)), some("max-calls")?, some("minutes")?)?;
+            let port = a.number("port", 9650)?;
+            need(port < 65536, "bad port")?;
+            open_shop(Arc::new(p), a.get("host").unwrap_or("127.0.0.1"), port as u16, Stop::new())?;
+            loop { std::thread::sleep(Duration::from_secs(3600)); }
+        }
+    }
+    Ok(0)
+}

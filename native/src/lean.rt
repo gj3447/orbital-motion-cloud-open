@@ -1,0 +1,327 @@
+#![dialect(Rust)]
+// Problems, the proof filter, the sandbox around Lean, model answers and shared failed attempts.
+use crate::base::*;
+use crate::json::{self, arr, n, obj, s, J};
+use crate::unicode::{blank, is_space, is_word, trim_end};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+pub const VERSION: &str = "4.34.1";
+pub const PROOF_LIMIT: usize = 20000;
+const ERROR_LIMIT: usize = 600;
+const SHARE_LIMIT: usize = 50;
+const AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+// A proof body may not start a new command, reach the outside world or skip the goal.
+const FORBIDDEN: &str = "sorry sorryAx admit stop native_decide axiom unsafe partial run_tac run_cmd by_elab syntax notation \
+    prefix postfix set_option open namespace section end theorem lemma def abbrev example instance inductive structure class \
+    attribute local scoped export import mutual initialize builtin_initialize deriving implemented_by extern universe variable IO";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task { pub id: String, pub digest: String, pub context: String, pub name: String, pub reward: u64, pub statement: String, pub title: String }
+pub type Tasks = BTreeMap<String, Task>;
+
+pub fn task(id: &str, t: &J) -> R<Task> {
+    exact(t, "context name reward statement title", id)?;
+    let reward = t.at("reward")?.as_u64().unwrap_or(0);
+    if reward == 0 { return Err(E::Refused(format!("bad reward in {}", id))); }
+    let (name, statement) = (t.str("name")?, t.str("statement")?);
+    let plain = name.bytes().enumerate().all(|(i, c)| c.is_ascii_lowercase() || i > 0 && (c.is_ascii_digit() || c == b'_'));
+    if name.is_empty() || !plain || !statement.starts_with(&format!("theorem {} ", name)) { return Err(E::Refused(format!("bad name in {}", id))); }
+    Ok(Task { id: id.to_string(), digest: digest("task", t), context: t.str("context")?.to_string(), name: name.to_string(), reward,
+              statement: statement.to_string(), title: t.str("title")?.to_string() })
+}
+pub fn tasks(root: &Path) -> R<Tasks> {
+    let mut out = BTreeMap::new();
+    let folder = root.join("tasks");
+    for file in listing(&folder, ".json") {
+        let id = file.trim_end_matches(".json").to_string();
+        out.insert(id.clone(), task(&id, &load(&folder.join(&file))?)?);
+    }
+    Ok(out)
+}
+
+struct Lean { program: String, prefix: String }
+static LEAN: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+
+fn which(name: &str) -> Option<String> {
+    for dir in env("PATH")?.split(':') {
+        let p = PathBuf::from(dir).join(name);
+        if !dir.is_empty() && std::fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) { return Some(text_of(&p)); }
+    }
+    None
+}
+fn lean() -> R<Lean> {
+    let slot = LEAN.get_or_init(|| Mutex::new(None));
+    if let Some((program, prefix)) = slot.lock().unwrap().clone() { return Ok(Lean { program, prefix }); }
+    let program = match env("OMC_LEAN").or_else(|| which("lean")) {
+        Some(p) if p.starts_with('/') => p,
+        Some(p) => text_of(&std::env::current_dir()?.join(p)),
+        None => return Err(E::Refused(format!("Lean is missing. Install elan, then: elan toolchain install leanprover/lean4:v{}", VERSION))),
+    };
+    let ask = |flag: &str| -> R<String> { Ok(String::from_utf8_lossy(&exec(&words(&[&program, flag]), b"", 60)?.out).trim().to_string()) };
+    let version = ask("--version")?;
+    if !version.contains(&format!("version {},", VERSION)) { return Err(E::Refused(format!("need Lean {}, found: {}", VERSION, head(&version, 80)))); }
+    let prefix = ask("--print-prefix")?;
+    *slot.lock().unwrap() = Some((program.clone(), prefix.clone()));
+    Ok(Lean { program, prefix })
+}
+
+/// Run Lean without network, secrets or write access. OMC_SANDBOX=docker suits Ubuntu 24.04, which blocks bwrap.
+fn sandbox(lean: &Lean, own: bool) -> R<Vec<String>> {
+    let flags = ["-j1", "-M2048", "--json", "--stdin"];
+    let limit = ["timeout", "-s", "KILL", "60"];
+    if env("OMC_SANDBOX").as_deref() == Some("docker") {
+        need(!lean.prefix.is_empty(), "cannot find the Lean toolchain folder")?;
+        let volume = format!("--volume={}:/lean:ro", lean.prefix);
+        let image = env("OMC_SANDBOX_IMAGE").unwrap_or_else(|| String::from("debian:trixie-slim"));
+        let mut c = words(&["docker", "run", "--rm", "-i", "--init", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--user=65534:65534", "--memory=3g", "--memory-swap=3g", "--pids-limit=128", "--cpus=2",
+            "--tmpfs=/tmp:size=64m", "--workdir=/tmp", &volume, &image]);
+        c.extend(words(&limit));
+        c.push(String::from("/lean/bin/lean"));
+        c.extend(words(&flags));
+        return Ok(c);
+    }
+    let bwrap = match which("bwrap") {
+        Some(b) => b,
+        None => {
+            need(own, "checking other people's proofs needs a sandbox: bwrap, or OMC_SANDBOX=docker (Linux)")?;
+            let mut c = vec![lean.program.clone()];
+            c.extend(words(&flags));
+            return Ok(c);
+        }
+    };
+    let home = PathBuf::from(env("HOME").unwrap_or_else(|| String::from("/root")));
+    let from = PathBuf::from(if lean.prefix.is_empty() { &lean.program } else { &lean.prefix });
+    let mut c = words(&[&bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", &text_of(&home)]);
+    for p in [from.canonicalize().unwrap_or(from), home.join(".elan")] {
+        if exists(&p) && p != home && p.starts_with(&home) { c.extend(words(&["--ro-bind", &text_of(&p), &text_of(&p)])); }
+    }
+    c.extend(words(&["--unshare-net", "--unshare-pid", "--die-with-parent", "--chdir", "/tmp"]));
+    c.extend(words(&limit));
+    c.push(lean.program.clone());
+    c.extend(words(&flags));
+    Ok(c)
+}
+
+/// First forbidden word or `#`, reading left to right.
+pub fn forbidden(proof: &str) -> Option<String> {
+    let mut word = String::new();
+    for c in proof.chars().chain(" ".chars()) {
+        if is_word(c) { word.push(c); continue; }
+        if !word.is_empty() {
+            if FORBIDDEN.split_whitespace().any(|f| f == word) || ["elab", "macro", "infix"].iter().any(|f| word.starts_with(f)) { return Some(word); }
+            word.clear();
+        }
+        if c == '#' { return Some(String::from("#")); }
+    }
+    None
+}
+
+/// Refused unless Lean accepts the proof of the original statement.
+pub fn check_proof(t: &Task, proof: &str, own: bool) -> R<()> {
+    need(!proof.is_empty() && proof.chars().count() <= PROOF_LIMIT, "proof is empty or too long")?;
+    need(proof.split('\n').all(|line| blank(line) || line.starts_with("  ")), "indent every proof line by two spaces")?;
+    if let Some(hit) = forbidden(proof) { return Err(E::Refused(format!("proof may not contain: {}", hit))); }
+    let source = format!("{}\n{} := by\n{}\n\n#print axioms _root_.{}\n", t.context, t.statement, proof, t.name);
+    judge(t, exec(&sandbox(&lean()?, own)?, source.as_bytes(), 75)?)
+}
+fn slow<T>(why: String) -> R<T> { Err(E::Slow(why)) }
+pub fn judge(t: &Task, p: Done) -> R<()> {
+    if p.late { return slow(String::from("Lean took longer than 60 seconds")); }
+    if p.code == Some(124) || p.code == Some(137) { return slow(String::from("Lean was stopped: too slow or too much memory")); }
+    if p.err.starts_with("bwrap:") || p.err.starts_with("docker:") || p.code == Some(125) {
+        return slow(format!("the sandbox does not start: {}", head(p.err.trim(), 300))); // our fault, not the proof's
+    }
+    let out = String::from_utf8_lossy(&p.out).into_owned();
+    let mut last = String::new();
+    let mut wrong: Option<String> = None;
+    for line in out.lines() {
+        let note = match json::parse(line.as_bytes()) { Ok(v) => v, Err(_) => return no("unexpected Lean output") };
+        let data = note.str("data")?.to_string();
+        if wrong.is_none() && (note.is("severity", "error") || data.contains("sorry")) { wrong = Some(head(&data, 900)); }
+        last = data;
+    }
+    if wrong.is_some() || p.code != Some(0) { return Err(E::Refused(format!("Lean: {}", wrong.unwrap_or_else(|| head(&p.err, 300))))); }
+    let report = last.contains(&format!("'{}'", t.name)) && (last.contains("does not depend on any axioms") || last.contains("depends on axioms: ["));
+    need(report, "no axiom report")?;
+    let mut extra: BTreeSet<String> = BTreeSet::new();
+    if let Some((_, list)) = last.split_once('[') {
+        for w in list.split(|c: char| !(is_word(c) || c == '.')) { if !w.is_empty() && !AXIOMS.contains(&w) { extra.insert(w.to_string()); } }
+    }
+    if extra.is_empty() { Ok(()) } else { Err(E::Refused(format!("disallowed axioms: {}", extra.into_iter().collect::<Vec<_>>().join(", ")))) }
+}
+/// A validator whose Lean or sandbox is broken must not start: it would only slow the others down.
+pub fn self_test() -> R<()> {
+    let t = Task { id: String::new(), digest: String::new(), context: String::new(), name: String::from("ready"), reward: 1,
+                   statement: String::from("theorem ready : True"), title: String::new() };
+    check_proof(&t, "  trivial", false)
+}
+
+// ---------- solving with any OpenAI-compatible model ----------
+
+/// curl reads the address, key and question from its standard input, so none of them shows up in the process list.
+pub fn curl(url: &str, headers: &[String], data: Option<&str>, seconds: u64) -> R<(u16, Vec<u8>)> {
+    let q = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let mut config = format!("silent\nshow-error\nmax-time = {}\nmax-filesize = 8000000\nwrite-out = \"\\n%{{http_code}}\"\nurl = \"{}\"\n", seconds, q(url));
+    for h in headers { config.push_str(&format!("header = \"{}\"\n", q(h))); }
+    if let Some(d) = data { config.push_str(&format!("data-binary = \"{}\"\n", q(d))); }
+    let p = exec(&words(&["curl", "-K", "-"]), config.as_bytes(), seconds + 5)?;
+    if p.code != Some(0) { return Err(E::Io(head(p.err.trim(), 300))); }
+    let cut = p.out.iter().rposition(|c| *c == b'\n').unwrap_or(0);
+    let code = std::str::from_utf8(&p.out[cut..]).unwrap_or("").trim().parse::<u16>().unwrap_or(0);
+    Ok((code, p.out[..cut].to_vec()))
+}
+pub fn ask_model(prompt: &str) -> R<String> {
+    let url = format!("{}/chat/completions", env("OMC_MODEL_URL").unwrap_or_else(|| String::from("http://127.0.0.1:11434/v1")).trim_end_matches('/'));
+    let mut headers = vec![String::from("Content-Type: application/json")];
+    if let Some(k) = env("OMC_MODEL_KEY") { headers.push(format!("Authorization: Bearer {}", k)); }
+    let most = env("OMC_MAX_TOKENS").unwrap_or_else(|| String::from("8192")).parse::<u64>().map_err(|_| E::Bad(String::from("OMC_MAX_TOKENS must be a number")))?;
+    let body = obj(vec![("model", J::Str(env("OMC_MODEL").unwrap_or_else(|| String::from("qwen3")))), ("max_tokens", n(most)),
+        ("temperature", J::Float(String::from("0.6"))), ("messages", arr(vec![obj(vec![("role", s("user")), ("content", s(prompt))])]))]);
+    let (code, raw) = curl(&url, &headers, Some(&json::encode(&body)), 300)?;
+    if code != 200 { return Err(E::Http(code, head(&String::from_utf8_lossy(&raw), 300))); }
+    let answer = json::parse(&raw)?;
+    let first = answer.arr("choices")?.first().cloned().unwrap_or(J::Null);
+    Ok(first.at("message")?.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string())
+}
+
+fn fenced(answer: &str) -> Option<&str> {
+    let mut last = None;
+    let mut at = 0;
+    while let Some(i) = answer[at..].find("```") {
+        let open = at + i;
+        let mut rest = &answer[open + 3..];
+        rest = rest.strip_prefix("lean").map(|r| r.strip_prefix('4').unwrap_or(r)).unwrap_or(rest);
+        let gap = &rest[..rest.len() - rest.trim_start_matches(is_space).len()];
+        match gap.rfind('\n') {
+            Some(nl) => {
+                let body = &rest[nl + 1..];
+                let end = body.find("```").unwrap_or(body.len());
+                last = Some(&body[..end]);
+                at = answer.len() - body.len() + end;
+                at = (at + 3).min(answer.len());
+            }
+            None => at = open + 1,
+        }
+    }
+    last
+}
+/// The tactic lines in a model's answer, indented the way the rules want them.
+pub fn proof_text(answer: &str) -> String {
+    let mut t = fenced(answer).unwrap_or(answer);
+    let begins = |line: &str, w: &str| line.strip_prefix(w).map(|r| !r.chars().next().map(is_word).unwrap_or(false)).unwrap_or(false);
+    if t.split('\n').any(|l| { let l = l.trim_start_matches(is_space); begins(l, "theorem") || begins(l, "lemma") }) {
+        if let Some((_, after)) = t.split_once(":= by") { t = after; }
+    }
+    t = t.trim_matches('\n');
+    let lead = t.trim_start_matches(is_space);
+    if begins(lead, "by") {
+        t = lead[2..].trim_start_matches(|c| c == ' ' || c == '\t');
+        t = t.strip_prefix('\n').unwrap_or(t);
+    }
+    let lines: Vec<&str> = t.split('\n').collect();
+    let mut margin: Option<&str> = None;
+    for l in lines.iter().filter(|l| !blank(l)) {
+        let own = &l[..l.len() - l.trim_start_matches(|c| c == ' ' || c == '\t').len()];
+        margin = Some(match margin {
+            None => own,
+            Some(m) => { let same = m.bytes().zip(own.bytes()).take_while(|(a, b)| a == b).count(); &m[..same] }
+        });
+    }
+    let cut = margin.unwrap_or("").len();
+    let plain: Vec<String> = lines.iter().map(|l| if blank(l) { String::new() } else { format!("  {}", &l[cut..]) }).collect();
+    plain.join("\n").trim_matches('\n').to_string()
+}
+
+// ---------- attempts: every check is kept, failures are shared so that nobody pays for the same dead end twice ----------
+
+pub fn notes_file() -> PathBuf { match env("OMC_NOTES") { Some(p) => PathBuf::from(p), None => root().join(".omc/attempts.jsonl") } }
+
+/// Keep one check on this computer. Nothing leaves it until `share`.
+pub fn note(file: &Path, t: &Task, proof: &str, error: Option<&str>) -> R<()> {
+    std::fs::create_dir_all(folder_of(file))?;
+    let row = obj(vec![("task", s(&t.id)), ("task_digest", s(&t.digest)), ("proof", J::Str(head(proof, PROOF_LIMIT))),
+                       ("error", match error { Some(e) => J::Str(head(e, ERROR_LIMIT)), None => J::Null })]);
+    let mut f = std::fs::OpenOptions::new().append(true).create(true).open(file)?;
+    f.write_all(format!("{}\n", json::encode(&row)).as_bytes())?;
+    Ok(())
+}
+/// Check a proof and keep the result. A busy computer says nothing about the proof, so that is not kept.
+pub fn checked(file: &Path, t: &Task, proof: &str) -> R<()> {
+    match check_proof(t, proof, true) {
+        Err(E::Refused(why)) => { note(file, t, proof, Some(&why))?; Err(E::Refused(why)) }
+        Ok(()) => note(file, t, proof, None),
+        other => other,
+    }
+}
+fn shared(t: &Task, path: &Path) -> R<Vec<(String, String, String)>> {
+    let packet = load(path)?;
+    let who = signer(&packet)?;
+    let b = packet.at("body")?;
+    exact(b, "attempts kind lean task task_digest", "attempts")?;
+    need(b.is("kind", "attempts") && b.is("task", &t.id) && b.is("task_digest", &t.digest), "attempts for another problem")?;
+    let list = b.arr("attempts")?;
+    need(!list.is_empty() && list.len() <= SHARE_LIMIT, "bad attempt list")?;
+    let mut out = Vec::new();
+    for a in list {
+        exact(a, "error proof", "attempt")?;
+        let (proof, error) = (a.str("proof")?, a.str("error")?);
+        need(proof.chars().count() <= PROOF_LIMIT && !error.is_empty() && error.chars().count() <= ERROR_LIMIT, "bad attempt")?;
+        out.push((who.clone(), proof.to_string(), error.to_string()));
+    }
+    Ok(out)
+}
+/// Signed failed attempts others shared for this problem: signer, proof, error. A broken file is skipped, not trusted.
+pub fn tried(t: &Task, root: &Path) -> Vec<(String, String, String)> {
+    let folder = root.join("attempts").join(&t.id);
+    let mut out = Vec::new();
+    for file in listing(&folder, ".json") {
+        match shared(t, &folder.join(&file)) { Ok(rows) => out.extend(rows), Err(why) => eprintln!("skipped {}: {}", file, why) }
+    }
+    out
+}
+/// Sign this computer's failed attempts at one problem. Accepted proofs stay private until `claim`.
+pub fn share(notes: &Path, t: &Task, key: &Path, root: &Path) -> R<(PathBuf, usize)> {
+    let seen: BTreeSet<String> = tried(t, root).into_iter().map(|x| x.1).collect();
+    let mut mine: Vec<(String, String)> = Vec::new();
+    for line in std::fs::read_to_string(notes).unwrap_or_default().lines() {
+        let row = json::parse(line.as_bytes())?;
+        let (proof, error) = (row.str("proof")?.to_string(), row.at("error")?.as_str().unwrap_or("").to_string());
+        if !row.is("task_digest", &t.digest) || error.is_empty() || seen.contains(&proof) { continue; }
+        match mine.iter().position(|x| x.0 == proof) { Some(i) => mine[i].1 = error, None => mine.push((proof, error)) }
+    }
+    need(!mine.is_empty(), "no new failed attempt at this problem on this computer")?;
+    let last = mine.len().saturating_sub(SHARE_LIMIT);
+    let rows: Vec<J> = mine[last..].iter().map(|x| obj(vec![("proof", s(&x.0)), ("error", s(&x.1))])).collect();
+    let count = rows.len();
+    let body = obj(vec![("kind", s("attempts")), ("task", s(&t.id)), ("task_digest", s(&t.digest)), ("lean", s(VERSION)), ("attempts", arr(rows))]);
+    let out = root.join("attempts").join(&t.id).join(format!("{}.json", &digest("attempts", &body)[..16]));
+    std::fs::create_dir_all(folder_of(&out))?;
+    write_new(&out, &format!("{}\n", json::readable(&sign(body, key)?, 1)), 0o644)?;
+    Ok((out, count))
+}
+pub fn solve(t: &Task, attempts: u64, example: &str, notes: &Path, ask: &dyn Fn(&str) -> R<String>) -> R<String> {
+    let others = tried(t, &root());
+    let mut last = String::new();
+    for (_, proof, error) in others.iter().skip(others.len().saturating_sub(3)) {
+        last.push_str(&format!("Someone else tried this and it failed, do not repeat it:\n```lean\n{}\n```\n{}\n", head(proof, 600), head(error, 300)));
+    }
+    for k in 1..attempts + 1 {
+        let answer = ask(&format!("Prove this in core Lean {}, without Mathlib.\n{}```lean\n{}\n{} := by\n```\n{}Return only the tactic block, in one lean code block.",
+                                  VERSION, example, t.context, t.statement, last))?;
+        let proof = proof_text(&answer);
+        match checked(notes, t, &proof) {
+            Ok(()) => return Ok(proof),
+            Err(E::Refused(why)) | Err(E::Slow(why)) => {
+                eprintln!("attempt {}: {}", k, head(first_line(&why), 120));
+                last = format!("This attempt failed:\n```lean\n{}\n```\n{}\n", head(&proof, 1500), why);
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Err(E::Refused(format!("no proof after {} attempts", attempts)))
+}
+pub fn proof_file(path: &str) -> R<String> { Ok(trim_end(&read_text(Path::new(path))?).to_string()) }

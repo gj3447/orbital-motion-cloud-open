@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+// Frames between the Rattle program and the small Rust launcher that starts OpenSSL, Lean, Docker and curl for it.
+// length u32, kind u8, id u64, then parts: length u32 and bytes. Little endian.
+use std::io::Read;
+
+pub const LIMIT: usize = 200_000_000;
+
+pub fn frame(kind: u8, id: u64, parts: &[&[u8]]) -> Vec<u8> {
+    let size: usize = 9 + parts.iter().map(|p| p.len() + 4).sum::<usize>();
+    let mut out = Vec::with_capacity(size + 4);
+    out.extend_from_slice(&(size as u32).to_le_bytes());
+    out.push(kind);
+    out.extend_from_slice(&id.to_le_bytes());
+    for p in parts {
+        out.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+fn number(b: &[u8]) -> usize { b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16 | (b[3] as usize) << 24 }
+
+pub fn take<T: Read>(input: &mut T) -> Option<(u8, u64, Vec<Vec<u8>>)> {
+    let mut size = [0u8; 4];
+    input.read_exact(&mut size).ok()?;
+    let size = number(&size);
+    if size < 9 || size > LIMIT { return None; }
+    let mut body = vec![0u8; size];
+    input.read_exact(&mut body).ok()?;
+    let mut id = 0u64;
+    for i in 0..8 { id |= (body[1 + i] as u64) << (8 * i); }
+    let mut parts = Vec::new();
+    let mut at = 9;
+    while at < size {
+        if size - at < 4 { return None; }
+        let n = number(&body[at..at + 4]);
+        at += 4;
+        if size - at < n { return None; }
+        parts.push(body[at..at + n].to_vec());
+        at += n;
+    }
+    Some((body[0], id, parts))
+}

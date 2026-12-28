@@ -1,0 +1,105 @@
+#![dialect(Rust)]
+// The first test ledger, test-1: one checker signs every block. All rules are applied again from the first block.
+use crate::base::*;
+use crate::json::{arr, n, obj, s, J};
+use crate::lean::{self, Tasks};
+use crate::money;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Whole numbers in, whole numbers out. An impossible transition is refused, never wrapped around.
+pub fn rule(name: &str, x: &[u64]) -> R<Vec<u64>> { money::run(name, x).ok_or_else(|| E::Bad(format!("invalid or overflowing {} transition", name))) }
+
+/// New sender balance, recipient balance and pool.
+pub fn payment(sender: u64, recipient: u64, pool: u64, amount: &J, previous: u64, nonce: &J, rate: u64) -> R<(u64, u64, u64)> {
+    let amount = match amount.as_u64() { Some(a) if a > 0 && a <= sender => a, _ => return no("not enough coins") };
+    let nonce = match nonce.as_u64() { Some(k) => k, None => return no("wrong nonce") };
+    let r = rule("pay", &[sender, recipient, pool, amount, previous, nonce, rate])?;
+    need(r[0] != 0, "not enough coins")?;
+    need(r[0] == 1, "wrong nonce")?;
+    Ok((r[1], r[2], r[3]))
+}
+
+#[derive(Clone)]
+pub struct Ledger {
+    pub root: PathBuf, pub lean: bool, pub genesis: J, pub cap: u64, pub chain: String, pub tasks: Tasks,
+    pub balances: BTreeMap<String, u64>, pub nonces: BTreeMap<String, u64>, pub solved: BTreeMap<String, String>,
+    pub supply: u64, pub height: u64, pub head: String,
+}
+
+impl Ledger {
+    pub fn open(root: &Path, lean: bool) -> R<Ledger> {
+        let g = load(&root.join("chain/genesis.json"))?;
+        exact(&g, "checker coin network nonce supply_cap", "genesis")?;
+        let cap = g.at("supply_cap")?.as_u64().unwrap_or(0);
+        need(cap > 0, "bad supply cap")?;
+        let chain = digest("genesis", &g);
+        let mut l = Ledger { root: root.to_path_buf(), lean, genesis: g, cap, chain: chain.clone(), tasks: lean::tasks(root)?, balances: BTreeMap::new(),
+                             nonces: BTreeMap::new(), solved: BTreeMap::new(), supply: 0, height: 0, head: chain };
+        for file in listing(&root.join("chain"), ".json").iter().filter(|f| f.as_bytes()[0].is_ascii_digit()) {
+            if *file != format!("{:06}.json", l.height + 1) { return Err(E::Refused(format!("missing or misnamed block before {}", file))); }
+            l.block(&load(&root.join("chain").join(file))?)?;
+        }
+        Ok(l)
+    }
+    pub fn block(&mut self, packet: &J) -> R<()> {
+        need(self.genesis.is("checker", &signer(packet)?), "block is not signed by the checker")?;
+        let b = packet.at("body")?;
+        exact(b, "chain entries height kind previous", "block")?;
+        need(b.is("kind", "block") && b.is("chain", &self.chain) && b.at("height")? == &n(self.height + 1) && b.is("previous", &self.head),
+             "block does not extend this ledger")?;
+        let entries = b.at("entries")?.as_arr().cloned().unwrap_or_default();
+        need(!entries.is_empty(), "empty block")?;
+        let mut next = self.clone(); // a late failure must not leave earlier transfers or rewards applied
+        for e in &entries { next.apply(e)?; }
+        next.height += 1;
+        next.head = digest("block", b);
+        *self = next;
+        Ok(())
+    }
+    pub fn apply(&mut self, packet: &J) -> R<()> {
+        let who = signer(packet)?;
+        let b = packet.at("body")?;
+        need(b.is("chain", &self.chain), "entry belongs to another ledger")?;
+        if b.is("kind", "proof") {
+            exact(b, "chain kind proof task task_digest", "proof entry")?;
+            let id = b.str("task")?.to_string();
+            let t = match self.tasks.get(&id) { Some(t) if b.is("task_digest", &t.digest) => t.clone(), _ => return no("unknown or changed problem") };
+            need(!self.solved.contains_key(&id), "this problem is already solved")?;
+            let r = rule("mint", &[self.supply, self.cap, t.reward, *self.balances.get(&who).unwrap_or(&0)])?;
+            need(r[0] == 1, "supply cap reached")?;
+            if self.lean { lean::check_proof(&t, b.str("proof")?, false)?; }
+            self.solved.insert(id, who.clone());
+            self.supply = r[1];
+            self.balances.insert(who, r[2]);
+        } else if b.is("kind", "transfer") {
+            exact(b, "amount chain kind nonce to", "transfer entry")?;
+            let to = b.at("to")?.as_str().unwrap_or("").to_string();
+            need(is_address(&to) && to != who, "bad recipient")?;
+            let get = |k: &String| *self.balances.get(k).unwrap_or(&0);
+            let r = payment(get(&who), get(&to), 0, b.at("amount")?, *self.nonces.get(&who).unwrap_or(&0), b.at("nonce")?, 0)?;
+            self.balances.insert(who.clone(), r.0);
+            self.balances.insert(to, r.1);
+            self.nonces.insert(who, b.u64("nonce")?);
+        } else { return no("unknown entry kind"); }
+        Ok(())
+    }
+    /// Checker only: re-check entries with Lean and append one signed block.
+    pub fn seal(&mut self, entries: Vec<J>, key: &Path) -> R<PathBuf> {
+        need(self.genesis.is("checker", &address_of(key)?), "this is not the checker key")?;
+        let body = obj(vec![("kind", s("block")), ("chain", s(&self.chain)), ("height", n(self.height + 1)), ("previous", s(&self.head)), ("entries", arr(entries))]);
+        let packet = sign(body, key)?;
+        self.lean = true;
+        self.block(&packet)?;
+        let path = self.root.join(format!("chain/{:06}.json", self.height));
+        write_new(&path, &format!("{}\n", crate::json::pretty(&packet, 1)), 0o644)?;
+        Ok(path)
+    }
+    pub fn summary(&self) -> J {
+        let g = &self.genesis;
+        let field = |k: &str| g.get(k).cloned().unwrap_or(J::Null);
+        obj(vec![("network", field("network")), ("coin", field("coin")), ("height", n(self.height)), ("supply", n(self.supply)), ("supply_cap", n(self.cap)),
+                 ("solved", n(self.solved.len() as u64)), ("proofs_rechecked", J::Bool(self.lean)), ("balances", counts(&self.balances))])
+    }
+}
+pub fn counts(m: &BTreeMap<String, u64>) -> J { obj(m.iter().map(|(k, v)| (k.as_str(), n(*v))).collect()) }

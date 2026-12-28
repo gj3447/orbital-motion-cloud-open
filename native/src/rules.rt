@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+mod ballot;
+mod learn;
+mod money;
+use std::io::{BufRead, Write};
+
+fn run(line: &str) -> Option<Vec<u64>> {
+    let mut input = line.split_whitespace();
+    let cmd = input.next()?;
+    let mut args = Vec::new();
+    for field in input { args.push(field.parse::<u64>().ok()?); }
+    match cmd {
+        "version" => Some(vec![1]),
+        "fit" | "score" | "pick" | "split" => learn::run(cmd, &args),
+        "advance" | "rounds" | "quorum" | "leader" | "majority" | "seal" | "block" => ballot::run(cmd, &args),
+        _ => money::run(cmd, &args),
+    }
+}
+
+fn main() {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let mut line = String::new();
+    let mut out = std::io::stdout();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Err(_) => std::process::exit(1),
+        }
+        let mut reply = String::new();
+        match run(&line) {
+            None => reply.push_str("invalid"),
+            Some(values) => for v in values {
+                if !reply.is_empty() { reply.push(' '); }
+                reply.push_str(&v.to_string());
+            }
+        }
+        reply.push('\n');
+        if out.write_all(reply.as_bytes()).is_err() || out.flush().is_err() { break; }
+    }
+}

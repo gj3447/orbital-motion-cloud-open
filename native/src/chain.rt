@@ -1,0 +1,349 @@
+#![dialect(Rust)]
+// Ledger whose blocks carry signatures of more than two thirds of the validators.
+use crate::ballot;
+use crate::base::*;
+use crate::community::{self, Community};
+use crate::handoff;
+use crate::hash;
+use crate::json::{self, arr, n, obj, s, J};
+use crate::lean::{self, Task, Tasks};
+use crate::ledger::{counts, payment, rule};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub const MAX_BYTES: usize = 4_000_000;
+pub const MAX_ENTRIES: u64 = 50;
+pub const SEAL_BLOCKS: u64 = 10_000; // an unused seal is forgotten after this many blocks
+
+pub type Key = (String, String);
+pub type Job = (Key, Task, String);
+pub type Judge = Arc<dyn Fn(&Task, &str) -> R<()> + Send + Sync>;
+
+pub fn vote(name: &str, x: &[u64]) -> R<Vec<u64>> { ballot::run(name, x).ok_or_else(|| E::Bad(format!("invalid {} question", name))) }
+
+// ---------- a small computing cost for every entry, so that flooding the network is expensive ----------
+
+pub fn work_seed(who: &str, body: &J) -> [u8; 48] {
+    let mut data = b"omc-open/work/1\0".to_vec();
+    data.extend_from_slice(json::encode(&arr(vec![s(who), body.without("work")])).as_bytes());
+    hash::sha384(&data)
+}
+/// Leading zero bits reached by this number.
+pub fn work_done(seed: &[u8; 48], number: u64) -> u64 {
+    let mut data = [0u8; 56];
+    data[..48].copy_from_slice(seed);
+    data[48..].copy_from_slice(&number.to_be_bytes());
+    let mut zeros = 0;
+    for b in hash::sha384(&data).iter() { if *b == 0 { zeros += 8; } else { return zeros + b.leading_zeros() as u64; } }
+    zeros
+}
+pub fn with_work(who: &str, body: J, bits: u64) -> J {
+    if bits == 0 { return body; }
+    let seed = work_seed(who, &body);
+    let mut number = 0u64;
+    while work_done(&seed, number) < bits { number += 1; }
+    body.with(vec![("work", n(number))])
+}
+pub fn seal_of(who: &str, task: &str, proof: &str, salt: &str) -> String { digest("seal", &arr(vec![s(who), s(task), s(proof), s(salt)])) }
+
+#[derive(Clone)]
+pub struct Chain {
+    pub folder: PathBuf, pub lean: bool, pub genesis: J, pub cap: u64, pub board: Option<Community>,
+    pub unit: u64, pub bits: u64, pub percent: u64, pub mode: String, pub founder: Option<String>, pub founder_percent: u64,
+    pub validators: Vec<String>, pub faults: u64, pub quorum: u64, pub council: u64, pub commons: u64, pub id: String, pub tasks: Arc<Tasks>,
+    pub balances: BTreeMap<String, u64>, pub nonces: BTreeMap<String, u64>, pub solved: BTreeMap<String, String>, pub seals: BTreeMap<Key, u64>,
+    pub supply: u64, pub height: u64, pub head: String,
+    pub checked: Arc<Mutex<HashMap<Key, String>>>, pub busy: Arc<Mutex<HashMap<Key, Option<Instant>>>>,
+    pub background: Option<SyncSender<Job>>, pub judge: Judge,
+}
+
+pub type Watch<'a> = &'a mut dyn FnMut(&Chain, &J) -> R<()>;
+
+impl Chain {
+    pub fn open(folder: &Path, lean: bool) -> R<Chain> { Chain::read(folder, lean::tasks(&root())?, lean, &mut |_, _| Ok(())) }
+
+    pub fn read(folder: &Path, tasks: Tasks, lean: bool, watch: Watch<'_>) -> R<Chain> {
+        let g = load(&folder.join("genesis.json"))?;
+        let first = g.get("work_bits").is_none(); // networks a to d
+        let extended = g.is("rules", community::RULES);
+        let fields = format!("coin founder network nonce supply_cap validators{}{}", if first { "" } else { " commons_percent unit work_bits" }, if extended { " rules" } else { "" });
+        exact(&g, &fields, "genesis")?;
+        let number = |k: &str| -> R<u64> { g.at(k)?.as_u64().ok_or_else(|| E::Refused(String::from("bad rules"))) };
+        let (unit, bits, percent) = if first { (1, 0, 0) } else { (number("unit")?, number("work_bits")?, number("commons_percent")?) };
+        need(unit > 0 && bits <= 64 && percent < 100, "bad rules")?;
+        let f = g.at("founder")?;
+        exact(f, "address mode percent", "founder share")?;
+        let cap = g.at("supply_cap")?.as_u64().unwrap_or(0);
+        need(cap > 0, "bad supply cap")?;
+        let share = f.at("percent")?.as_u64().unwrap_or(100);
+        let mode = f.str("mode")?.to_string();
+        let founder = f.at("address")?.as_str().map(|a| a.to_string());
+        need(share < 100 && ["none", "genesis", "stream"].contains(&mode.as_str()), "bad founder share")?;
+        need((mode == "none") == (share == 0) && (share == 0) == (*f.at("address")? == J::Null), "bad founder share")?;
+        need(share == 0 || founder.as_deref().map(is_address).unwrap_or(false), "bad founder address")?;
+        let id = digest("genesis", &g);
+        let mut c = Chain {
+            folder: folder.to_path_buf(), lean, cap, board: if extended { Some(Community::new()) } else { None }, unit, bits, percent,
+            mode, founder, founder_percent: share, validators: Vec::new(), faults: 0, quorum: 0, council: 0, commons: 0, id: id.clone(), tasks: Arc::new(tasks),
+            balances: BTreeMap::new(), nonces: BTreeMap::new(), solved: BTreeMap::new(), seals: BTreeMap::new(), supply: 0, height: 0, head: id,
+            checked: Arc::new(Mutex::new(HashMap::new())), busy: Arc::new(Mutex::new(HashMap::new())), background: None,
+            judge: Arc::new(|t: &Task, p: &str| lean::check_proof(t, p, false)), genesis: g.clone(),
+        };
+        c.appoint(g.at("validators")?)?;
+        if extended { need(bits > 0 && percent > 0 && c.mode == "none", "community requires work, fee sharing and no founder")?; }
+        if c.mode == "genesis" {
+            let amount = rule("genesis", &[cap, share])?[0];
+            if let Some(f) = c.founder.clone() { c.mint(&f, amount)?; }
+        }
+        while exists(&c.path(c.height + 1)) {
+            let sealed = load(&c.path(c.height + 1))?;
+            c.accept(&sealed, false)?;
+            watch(&c, sealed.at("block")?)?;
+        }
+        let files = listing(&folder.join("chain"), ".json").iter().filter(|f| f.as_bytes()[0].is_ascii_digit()).count() as u64;
+        need(files == c.height, "a block is missing")?;
+        Ok(c)
+    }
+
+    pub fn appoint(&mut self, validators: &J) -> R<()> {
+        let list = validators.as_arr().cloned().unwrap_or_default();
+        let names: Vec<String> = list.iter().filter_map(|a| a.as_str()).filter(|a| is_address(a)).map(|a| a.to_string()).collect();
+        let distinct: BTreeSet<&String> = names.iter().collect();
+        need(!names.is_empty() && names.len() == list.len() && names.len() <= 100 && distinct.len() == names.len(), "bad validators")?;
+        need(self.board.is_none() || names.len() >= 4, "community requires at least four validators")?;
+        let q = vote("quorum", &[names.len() as u64])?;
+        self.faults = q[0];
+        self.quorum = q[1];
+        self.validators = names;
+        Ok(())
+    }
+
+    /// Work done for this entry; refuses too little. Needs no signature check, so it is the cheap first test.
+    pub fn work(&self, packet: &J) -> R<u64> {
+        if self.bits == 0 { return Ok(0); }
+        let b = packet.at("body")?;
+        let number = match b.get("work").and_then(|w| w.as_u64()) { Some(w) => w, None => return no("entry carries no work") };
+        let done = work_done(&work_seed(&address(packet.at("public_key")?)?, b), number);
+        need(done >= self.bits, "entry carries too little work")?;
+        Ok(done)
+    }
+    pub fn path(&self, height: u64) -> PathBuf { self.folder.join(format!("chain/{:06}.json", height)) }
+    pub fn balance(&self, who: &str) -> u64 { *self.balances.get(who).unwrap_or(&0) }
+    pub fn nonce(&self, who: &str) -> u64 { *self.nonces.get(who).unwrap_or(&0) }
+
+    pub fn mint(&mut self, who: &str, amount: u64) -> R<()> {
+        let r = rule("mint", &[self.supply, self.cap, amount, self.balance(who)])?;
+        need(r[0] == 1, "supply cap reached")?;
+        self.supply = r[1];
+        if amount > 0 { self.balances.insert(who.to_string(), r[2]); }
+        Ok(())
+    }
+
+    fn check(&self, t: &Task, proof: &str) -> R<()> {
+        let key = (t.digest.clone(), proof.to_string());
+        let known = self.checked.lock().unwrap().get(&key).cloned();
+        let verdict = match known {
+            Some(v) => v,
+            None => {
+                if let Some(jobs) = &self.background { // a node keeps working while Lean runs elsewhere
+                    let mut busy = self.busy.lock().unwrap();
+                    let again = match busy.get(&key) { None => true, Some(None) => false, Some(Some(t)) => Instant::now() > *t };
+                    if again && jobs.try_send((key.clone(), t.clone(), proof.to_string())).is_ok() { busy.insert(key, None); }
+                    return Err(E::Slow(String::from("Lean is still checking this proof")));
+                }
+                let v = match (self.judge)(t, proof) {
+                    Ok(()) => String::new(),
+                    Err(E::Refused(w)) => if w.is_empty() { String::from("refused") } else { w },
+                    Err(E::Bad(w)) => format!("unexpected Lean output: {}", w),
+                    Err(other) => return Err(other), // not remembered: a busy moment must not become a permanent no
+                };
+                self.checked.lock().unwrap().insert(key, v.clone());
+                v
+            }
+        };
+        need(verdict.is_empty(), &verdict)
+    }
+
+    /// Model fees round the public share up to the smallest ledger unit.
+    pub fn research_share(&self, amount: u64) -> R<u64> { Ok(rule("fee", &[amount, self.percent])?[0]) }
+
+    /// New solver credit, founder credit and recycled model fees, in ledger units.
+    pub fn proof_shares(&self, t: &Task, pool: u64) -> R<(u64, u64, u64)> {
+        if let Some(board) = &self.board {
+            let c = board.calls.get(&t.id).ok_or_else(|| E::Bad(String::from("no reward for this task")))?;
+            return Ok((c.mint.unwrap_or(0), 0, c.pool.unwrap_or(0)));
+        }
+        let r = rule("shares", &[t.reward, self.unit, if self.mode == "stream" { self.founder_percent } else { 0 }, pool])?;
+        Ok((r[0], r[1], r[2]))
+    }
+
+    pub fn apply(&mut self, packet: &J, height: u64, lean: bool) -> R<()> {
+        let who = signer(packet)?;
+        let b = packet.at("body")?;
+        need(b.is("chain", &self.id), "entry belongs to another network")?;
+        let kind = b.get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string();
+        let work = if self.bits > 0 { " work" } else { "" };
+        self.work(packet)?;
+        if let Some(board) = self.board.as_mut() { board.advance(height); }
+        if self.board.is_some() && community::ACTIONS.contains(&kind.as_str()) {
+            let mut board = self.board.take().unwrap_or_else(Community::new);
+            let done = board.apply(self, &who, b, height);
+            self.board = Some(board);
+            done?;
+        } else if kind == "seal" {
+            exact(b, &format!("chain kind seal{}", work), "seal entry")?;
+            let key = (who, b.at("seal")?.as_str().unwrap_or("").to_string());
+            need(hex96(&key.1) && !self.seals.contains_key(&key), "bad or repeated seal")?;
+            self.seals.insert(key, height);
+        } else if kind == "proof" {
+            self.proof(who, b, height, lean, work)?;
+        } else if kind == "council" && self.bits > 0 {
+            self.change(b)?;
+        } else if kind == "transfer" || kind == "payment" && self.bits > 0 {
+            let paid = kind == "payment";
+            exact(b, &format!("amount chain kind nonce to{}{}", if paid { " memo" } else { "" }, work), "transfer entry")?;
+            need(!paid || b.at("memo")?.as_str().map(hex96).unwrap_or(false), "bad memo")?;
+            let to = b.at("to")?.as_str().unwrap_or("").to_string();
+            need(is_address(&to) && to != who, "bad recipient")?;
+            let r = payment(self.balance(&who), self.balance(&to), self.commons, b.at("amount")?, self.nonce(&who), b.at("nonce")?, if paid { self.percent } else { 0 })?;
+            self.balances.insert(who.clone(), r.0);
+            self.balances.insert(to, r.1);
+            self.commons = r.2;
+            self.nonces.insert(who, b.u64("nonce")?);
+        } else { return no("unknown entry kind"); }
+        if let Some(mut board) = self.board.take() {
+            let done = board.fund(self);
+            self.board = Some(board);
+            done?;
+            let held: u128 = self.balances.values().map(|x| *x as u128).sum::<u128>() + self.commons as u128;
+            need(held == self.supply as u128, "fund conservation failed")?;
+        }
+        Ok(())
+    }
+
+    fn proof(&mut self, who: String, b: &J, height: u64, lean: bool, work: &str) -> R<()> {
+        exact(b, &format!("chain kind proof salt task task_digest{}{}", work, if self.board.is_some() { " serial" } else { "" }), "proof entry")?;
+        let (id, proof, salt) = match (b.at("task")?.as_str(), b.at("proof")?.as_str(), b.at("salt")?.as_str()) {
+            (Some(a), Some(p), Some(c)) => (a.to_string(), p.to_string(), c.to_string()),
+            _ => return no("proof entry must be text"),
+        };
+        let t = match self.tasks.get(&id) { Some(t) if b.is("task_digest", &t.digest) => t.clone(), _ => return no("unknown or changed problem") };
+        need(!self.solved.contains_key(&id), "this problem is already solved")?;
+        if let Some(board) = &self.board { need(b.at("serial")? == &n(board.eligible(&who, &id, height)?), "proof has stale consent")?; }
+        let early = match self.seals.get(&(who.clone(), seal_of(&who, &id, &proof, &salt))) { Some(h) => vote("seal", &[*h, height, SEAL_BLOCKS])?[0] == 1, None => false };
+        need(early, "seal this proof in an earlier block first")?;
+        if lean { self.check(&t, &proof)?; }
+        let (base, share, bonus) = self.proof_shares(&t, self.commons)?;
+        let founder = self.founder.clone().unwrap_or_default();
+        let same = who == founder;
+        let r = rule("proof", &[self.supply, self.cap, self.balance(&who), self.balance(&founder), self.commons, base, share, bonus, same as u64])?;
+        need(r[0] == 1, "supply cap reached")?;
+        self.supply = r[1];
+        self.balances.insert(who.clone(), r[2]);
+        if share > 0 && !same { self.balances.insert(founder, r[3]); }
+        self.commons = r[4];
+        if let Some(board) = self.board.as_mut() { board.solved(&id); }
+        self.solved.insert(id, who);
+        Ok(())
+    }
+
+    fn change(&mut self, b: &J) -> R<()> {
+        let extended = self.board.is_some();
+        exact(b, if extended { "approvals chain kind validators work plan ready" } else { "approvals chain kind validators work" }, "council entry")?;
+        let approvals = b.at("approvals")?.as_arr().cloned().unwrap_or_default();
+        need(b.at("approvals")?.as_arr().is_some() && approvals.len() <= self.validators.len(), "bad approvals")?;
+        let next = b.at("validators")?;
+        let mut approval = obj(vec![("kind", s("approve")), ("chain", s(&self.id)), ("council", n(self.council + 1)), ("validators", next.clone())]);
+        if extended {
+            self.clone().appoint(next)?;
+            let plan = b.at("plan")?.as_str().unwrap_or("").to_string();
+            need(hex96(&plan), "bad plan digest")?;
+            let ready = b.at("ready")?.as_arr().cloned().unwrap_or_default();
+            need(ready.len() == next.as_arr().map(|v| v.len()).unwrap_or(0), "missing readiness")?;
+            let step = handoff::transition(self, next, &plan);
+            let fields: Vec<(&str, J)> = step.as_obj().map(|m| m.iter().map(|(k, v)| (k.as_str(), v.clone())).collect()).unwrap_or_default();
+            approval = approval.with(fields);
+            let statement = step.with(vec![("kind", s("handoff-ready"))]);
+            need(ready.iter().all(|p| p.get("body") == Some(&statement)), "stale readiness")?;
+            let mut signed = BTreeSet::new();
+            for p in &ready { signed.insert(signer(p)?); }
+            let wanted: BTreeSet<String> = next.as_arr().map(|v| v.iter().filter_map(|a| a.as_str()).map(|a| a.to_string()).collect()).unwrap_or_default();
+            need(signed == wanted, "missing candidate signature")?;
+        }
+        let mut agreed = BTreeSet::new();
+        for p in &approvals {
+            need(p.get("body") == Some(&approval), "approval is for something else")?;
+            agreed.insert(signer(p)?);
+        }
+        let mut question = vec![self.validators.len() as u64];
+        for (i, v) in self.validators.iter().enumerate() { if agreed.contains(v) { question.push(i as u64); } }
+        need(vote("majority", &question)?[0] == 1, "not enough validators approved this change")?;
+        self.appoint(next)?; // they decide from the next block on
+        self.council += 1;
+        if let Some(board) = self.board.as_mut() { board.rotate(); }
+        Ok(())
+    }
+
+    /// State after this block, or refused. Does not change this ledger.
+    pub fn after(&self, block: &J, lean: bool) -> R<Chain> {
+        exact(block, "chain entries height kind previous", "block")?;
+        let height = match block.at("height")?.as_u64() { Some(h) => h, None => return no("invalid block height") };
+        let entries = match block.at("entries")?.as_arr() { Some(e) => e, None => return no("bad number of entries") };
+        let r = vote("block", &[self.height, height, (block.is("kind", "block") && block.is("chain", &self.id)) as u64, block.is("previous", &self.head) as u64,
+                                entries.len() as u64, MAX_ENTRIES, json::encode(block).len() as u64, MAX_BYTES as u64 / 2])?;
+        need(r[0] == 1, "block does not extend this ledger")?;
+        need(r[1] == 1, "bad number of entries or block is too large")?;
+        let mut next = self.clone();
+        for e in entries { next.apply(e, height, lean)?; }
+        next.height = height;
+        next.head = digest("block", block);
+        Ok(next)
+    }
+
+    /// Refused unless enough validators signed this vote at the next height, all in one round.
+    pub fn majority(&self, votes: &J, kind: &str, name: &str, round: Option<i64>) -> R<()> {
+        let votes = match votes.as_arr() { Some(v) if v.len() <= self.validators.len() => v, _ => return no("bad votes") };
+        let mut question = vec![self.validators.len() as u64];
+        let mut same = round.map(|r| r as i128);
+        for p in votes {
+            let who = signer(p)?;
+            let b = p.at("body")?;
+            exact(b, "block chain height kind round", "vote")?;
+            let seat = self.validators.iter().position(|v| *v == who);
+            need(seat.is_some() && b.is("kind", kind) && b.is("chain", &self.id) && b.is("block", name) && b.at("height")? == &n(self.height + 1), "vote does not match this block")?;
+            let r = match b.at("round")?.as_u64() { Some(r) => r as i128, None => return no("invalid voting round") };
+            need(same.is_none() || same == Some(r), "not enough validators signed this block")?;
+            same = Some(r);
+            question.push(seat.unwrap_or(0) as u64);
+        }
+        need(same.is_some() && vote("majority", &question)?[0] == 1, "not enough validators signed this block")
+    }
+
+    /// Append a block that carries enough precommit signatures.
+    pub fn accept(&mut self, sealed: &J, save: bool) -> R<()> {
+        exact(sealed, "block commit", "sealed block")?;
+        let block = sealed.at("block")?;
+        self.majority(sealed.at("commit")?, "precommit", &digest("block", block), None)?;
+        let next = self.after(block, self.lean)?;
+        if save { write(&self.path(next.height), sealed)?; }
+        *self = next;
+        Ok(())
+    }
+
+    pub fn field(&self, name: &str) -> J { self.genesis.get(name).cloned().unwrap_or(J::Null) }
+    pub fn coin(&self) -> String { self.field("coin").as_str().unwrap_or("").to_string() }
+    pub fn summary(&self) -> J {
+        obj(vec![("network", self.field("network")), ("coin", self.field("coin")), ("height", n(self.height)), ("head", s(&self.head)), ("supply", n(self.supply)),
+                 ("supply_cap", n(self.cap)), ("founder", self.field("founder")), ("unit", n(self.unit)), ("commons", n(self.commons)), ("council", n(self.council)),
+                 ("validators", n(self.validators.len() as u64)), ("quorum", n(self.quorum)), ("solved", n(self.solved.len() as u64)), ("balances", counts(&self.balances))])
+    }
+}
+
+/// Signed entry with the work this network asks for.
+pub fn entry(c: &Chain, key: &Path, body: J) -> R<J> {
+    let who = address_of(key)?;
+    sign(with_work(&who, body.with(vec![("chain", s(&c.id))]), c.bits), key)
+}

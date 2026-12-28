@@ -29,11 +29,11 @@ The test coin has no monetary value. Anyone can independently verify and reuse a
 
 ## 네 개의 로컬 노드에서 직접 체험하기
 
-[설치](#참여하기) 뒤 Python 3.11 이상에서 아래 명령을 실행하면 새 지갑으로 첫 보상을 받고, 철회하고, 발행이 끝난 뒤 이용료만으로 다음 보상을 내는 과정을 확인할 수 있습니다. 새 폴더를 지정합니다.
+[설치](#참여하기) 뒤 아래 명령을 실행하면 새 지갑으로 첫 보상을 받고, 철회하고, 발행이 끝난 뒤 이용료만으로 다음 보상을 내는 과정을 확인할 수 있습니다. 새 폴더를 지정합니다.
 
 ```sh
-python3 tests/test_community.py --demo .omc/demo
-python3 omc_node.py audit .omc/demo
+omc-open demo .omc/demo
+omc-open node audit .omc/demo
 ```
 
 **[공동 연구 시험망 안내](COMMUNITY.md)** · 브라우저에서 `.omc/demo/index.html`을 열면 두 안건의 심사와 보상을 볼 수 있습니다. 일회용 키를 쓰며 기존 장부와 잔액은 건드리지 않습니다. 모델 답변은 고정된 예시입니다. 운영자 독립과 실제 수요는 외부 참여로 따로 확인해야 합니다.
@@ -59,32 +59,32 @@ python3 omc_node.py audit .omc/demo
 
 ## 참여하기
 
-Linux에서는 아래 두 줄이 준비를 끝냅니다. 장부 규칙을 빌드할 Rust가 없으면 이 폴더의 `.omc/`에 받습니다. Rattle 컴파일러가 있다면 `build/rattle`과 `library`가 있는 폴더를 `RATTLE_HOME`으로 지정하세요. C 컴파일러가 필요합니다(Ubuntu: `sudo apt install build-essential perl`). [`setup.sh`](setup.sh)는 `sudo` 없이 OpenSSL과 설정을 이 폴더의 `.omc/`에, Lean을 `~/.elan`에 넣습니다.
-Docker가 필요하면 이미 있는 것을 쓰고, 없으면 멈춘 이유를 알려 줍니다. 빈 Ubuntu 24.04 환경에서 54초 걸렸고 `.omc/`가 약 520MB를 썼습니다(2026-12-28, 빠른 컴퓨터 한 대).
+Linux에서는 아래 두 줄이 준비를 끝냅니다. 프로그램을 빌드할 Rust가 없으면 이 폴더의 `.omc/`에 받습니다. Rattle 컴파일러가 있다면 `build/rattle`과 `library`가 있는 폴더를 `RATTLE_HOME`으로 지정하세요. C 컴파일러가 필요합니다(Ubuntu: `sudo apt install build-essential perl`). [`setup.sh`](setup.sh)는 `sudo` 없이 OpenSSL과 설정을 이 폴더의 `.omc/`에, Lean을 `~/.elan`에 넣습니다.
+Docker가 필요하면 이미 있는 것을 쓰고, 없으면 멈춘 이유를 알려 줍니다. 빈 Ubuntu 24.04 환경에서 44초 걸렸고 `.omc/`가 약 530MB를 썼습니다(2026-12-28, 빠른 컴퓨터 한 대).
 
 ```sh
 git clone https://github.com/gj3447/orbital-motion-cloud-open && cd orbital-motion-cloud-open
 ./setup.sh && . .omc/env.sh                 # 새 터미널을 열 때마다 . .omc/env.sh
 ```
 
-직접 준비하려면 Python 3.10 이상, OpenSSL 3.5 이상(`OMC_OPENSSL`), Lean 4.34.1(`OMC_LEAN`), `bwrap` 또는 Docker(`OMC_SANDBOX=docker`)를 갖추고 `rustc`로 `bash native/build.sh portable`을 한 번 실행합니다.
+직접 준비하려면 OpenSSL 3.5 이상(`OMC_OPENSSL`), Lean 4.34.1(`OMC_LEAN`), `bwrap` 또는 Docker(`OMC_SANDBOX=docker`)를 갖추고 `rustc`로 `bash native/build.sh portable`을 한 번 실행한 뒤 `.omc/bin`을 `PATH`에 넣습니다. `curl`은 모델을 부를 때 씁니다.
 
 ```sh
-python3 omc_open.py key my-key.pem          # 비밀 키. 잃어버리면 코인을 되찾을 수 없고, 절대 올리지 마세요
-python3 omc_open.py tasks                   # 문제와 보상 보기
-python3 omc_open.py show 002
+omc-open key my-key.pem          # 비밀 키. 잃어버리면 코인을 되찾을 수 없고, 절대 올리지 마세요
+omc-open tasks                   # 문제와 보상 보기
+omc-open show 002
 ```
 
 직접 증명을 쓰거나 AI에게 맡깁니다. OpenAI 호환 주소를 가진 모델이면 무엇이든 되고, 기본값은 내 컴퓨터의 Ollama입니다.
 
 ```sh
-python3 omc_open.py check 002 proof.txt     # 직접 쓴 증명 검사. 모든 줄을 두 칸 들여 씁니다
-OMC_MODEL=qwen3 python3 omc_open.py solve 002 proof.txt
-python3 omc_open.py claim 002 proof.txt my-key.pem claims/002-내이름.json
+omc-open check 002 proof.txt     # 직접 쓴 증명 검사. 모든 줄을 두 칸 들여 씁니다
+OMC_MODEL=qwen3 omc-open solve 002 proof.txt
+omc-open claim 002 proof.txt my-key.pem claims/002-내이름.json
 ```
 
 `check`는 통과하든 거절되든 결과를 내 컴퓨터의 `.omc/attempts.jsonl`에 남깁니다. **실패도 쌓여야 다음 사람이 같은 길을 되풀이하지 않습니다.**
-`python3 omc_open.py share 002 my-key.pem`이 거절된 시도만 서명해 [`attempts/`](attempts/README.md)에 넣고, 풀 리퀘스트로 보내면 공개됩니다.
+`omc-open share 002 my-key.pem`이 거절된 시도만 서명해 [`attempts/`](attempts/README.md)에 넣고, 풀 리퀘스트로 보내면 공개됩니다.
 `tried 002`가 남들의 실패를 보여 주고, `solve`는 그것을 먼저 읽습니다. 통과한 증명은 베껴질 수 있어 공유하지 않고 `claim`으로 냅니다.
 
 답이 비어 나오면 모델이 생각하다 한도에 걸린 것입니다. `OMC_MAX_TOKENS`(기본 8192)를 늘리세요.
@@ -100,8 +100,8 @@ Meta의 공개 모델 Muse Glimmer 1.5 30B로 연습 문제 5개를 문제당 6�
 제출하면 증명을 [Apache-2.0](LICENSE)으로 공개하는 데 동의하는 것입니다. 이 프로그램은 여러분의 컴퓨터에 원격으로 접속하지 않습니다.
 
 ```sh
-python3 omc_open.py send 받는주소 5 my-key.pem claims/send-1.json   # 송금도 같은 방법으로 제출
-python3 omc_open.py audit                                           # 전체 장부를 직접 재검사 (Linux와 bwrap 또는 Docker 필요)
+omc-open send 받는주소 5 my-key.pem claims/send-1.json   # 송금도 같은 방법으로 제출
+omc-open audit                                           # 전체 장부를 직접 재검사 (Linux와 bwrap 또는 Docker 필요)
 ```
 
 <a id="commons"></a>
@@ -110,8 +110,8 @@ python3 omc_open.py audit                                           # 전체 장
 설치 후 로컬 공개 장부의 합의 서명과 잔액, 문제 판본, Lean 증명을 처음부터 다시 검사합니다. 개인 키와 모델이 필요 없습니다.
 
 ```sh
-python3 omc_commons.py report networks/open-1
-python3 omc_commons.py report networks/open-1 --export .omc/proofs.jsonl --html .omc/commons.html
+omc-open commons report networks/open-1
+omc-open commons report networks/open-1 --export .omc/proofs.jsonl --html .omc/commons.html
 ```
 
 브라우저로 `.omc/commons.html`을 열면 요금 분배와 공개 증명을 오프라인에서 볼 수 있습니다. HTML과 JSONL은 새 파일에만 씁니다.
@@ -127,27 +127,33 @@ python3 omc_commons.py report networks/open-1 --export .omc/proofs.jsonl --html 
 
 ```sh
 # 001번을 검사한 뒤 예시로 읽고, 설정한 모델에 002번 풀이를 한 번 요청합니다.
-OMC_MODEL=qwen3 python3 omc_commons.py solve networks/open-1 002 .omc/proof-002.txt --example 001 --attempts 1
+OMC_MODEL=qwen3 omc-open commons solve networks/open-1 002 .omc/proof-002.txt --example 001 --attempts 1
 ```
 
 이 명령은 기기에 설정한 모델을 사용합니다. 외부 모델 주소라면 공개 문제와 예시가 그곳에 전달되고 해당 서비스 요금이 발생할 수 있습니다.
 생성한 증명도 다시 검사합니다. 통과하면 로컬 파일에만 쓰며, 실제 망에 내기 전에는 [최신 블록과 제출 절차](networks/README.md)를 확인하세요.
 과거 예시가 새 문제에 도움이 되는 정도는 아직 모릅니다. 이 명령으로 모델의 가중치를 바꾸지는 않습니다.
 
-## Rattle 실행 파일
+## 무엇으로 만들었나
 
-장부가 읽는 규칙은 [native/src](native/src)에 있습니다. 실행 파일은 각자 만들고 장부에 싣지 않습니다. 검사자 키가 든 폴더를 바꾸기 전에 별도 폴더에서 기존 블록을 재생해 끝 지문과 잔액을 대조하세요.
+장부, 합의, 통신, 모델 결제, 학습과 명령을 모두 Rattle 소스 한 벌([native/src](native/src))로 썼습니다. 실행 파일은 각자 만들고 장부에 싣지 않습니다.
+
+| 실행 파일 | 하는 일 |
+|---|---|
+| `omc-core` | 장부의 모든 판단과 노드. Rattle 컴파일러가 있으면 그것으로, 없으면 같은 소스를 `rustc`로 빌드합니다 |
+| `omc-open` | 사용자가 부르는 작은 Rust 프로그램. Rattle 라이브러리에는 다른 프로그램을 실행하는 기능이 없어 OpenSSL, Lean, `bwrap`, Docker, `curl`만 대신 실행합니다 |
+| `omc-rules` | 금액·투표·학습의 정수 규칙만 따로 시험하는 프로그램 |
 
 ```sh
-bash native/build.sh rattle
-python3 -B -m unittest discover -s tests -p 'test_rattle_rules.py'
-python3 -B omc_node.py audit networks/open-1
+bash native/build.sh rattle       # RATTLE_HOME 필요. 없으면 portable
+omc-open test                     # 두 빌드가 같은 시험을 통과해야 합니다. 일부만: --only agreement
+omc-open node audit networks/open-1
 ```
 
-- `learn.rt`는 토큰 번호로 빈도와 추천 순위, 뒤쪽 문제의 점수를 계산합니다. 파일 읽기와 유니코드 토큰 구분은 Python이 맡습니다.
-- `money.rt`는 이용료 올림, 기여 보상, 송금 잔액, 적립금 예약과 심사 결과를 계산합니다. 금액·발행 한도·순번은 부호 없는 64비트 정수 범위입니다. 범위를 벗어나면 거절합니다. 종전의 큰 정수 장부는 전환 전 확인이 필요합니다.
-- `ballot.rt`는 제안자 순번, 검사자별 한 표, 정족수, 블록 연결, 합의 단계와 시간 만료를 판정합니다. Python은 메시지를 받고 서명과 증명을 확인한 뒤 상태와 투표를 기록합니다. 서명은 OpenSSL, 증명은 Lean이 확인합니다.
-- 주 실행 파일은 Rattle 컴파일러로 만드는 `--unproved` 빌드입니다. 형식 증명이 없습니다. ARM 등에서는 `bash native/build.sh portable`로 같은 Rust 방언 소스를 Rust 컴파일러로 빌드할 수 있습니다. 빌드 방식은 `.omc/bin/compiler`에 기록합니다. 실행 도중에 컴파일러나 규칙을 자동으로 바꾸지 않습니다. 소스 변경 후 새 실행 파일을 빌드하고 프로세스를 새로 시작해야 합니다.
+- 서명은 OpenSSL, 증명은 Lean이 확인합니다. 이 둘과 격리 도구, `curl`, 설치 스크립트(bash)는 그대로 외부 프로그램입니다.
+- Rattle 빌드는 `--unproved`입니다. **형식 증명이 없고 시험만 통과했습니다.** 어느 쪽으로 빌드했는지는 `.omc/bin/compiler`에 적힙니다.
+- 금액·발행 한도·순번은 부호 없는 64비트 정수입니다. 소수, 같은 이름이 두 번 나오는 항목, 100겹이 넘게 겹친 자료는 받지 않습니다. 옛 Python 판보다 엄격하므로 **한 망의 검사자는 모두 같은 판으로 바꿔야 합니다.**
+- 검사자 노드를 바꾸기 전에는 장부 사본을 `omc-open node audit`로 재생해 끝 지문과 잔액을 먼저 대조하세요. 투표 기록 파일의 형식은 옛 판과 같습니다.
 
 ## 규칙
 
@@ -159,7 +165,7 @@ python3 -B omc_node.py audit networks/open-1
 - 지금 문제는 참여 방법을 시험하는 연습 문제입니다. 새로운 수학 발견으로 세지 않습니다.
 - 새 원문은 `tasks/`와 같은 형식으로 제안합니다. 공동 연구판은 설치된 문제 중 무엇에 얼마를 지급할지 `nominate`와 `review`로 결정합니다.
 
-시험: `python3 -m unittest discover -s tests`
+시험: `omc-open test`
 
 ## 공동 연구판의 수용 기준
 
