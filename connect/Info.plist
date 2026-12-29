@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>OMC Connect</string>
+<key>CFBundleIdentifier</key><string>org.orbital-motion-cloud.connect</string>
+<key>CFBundleExecutable</key><string>omc-connect</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+</dict></plist>

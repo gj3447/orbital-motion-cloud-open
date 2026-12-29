@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>입체운행구름 · OMC Connect</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box} [hidden]{display:none!important}
+:root{font-family:system-ui,"Apple SD Gothic Neo","Malgun Gothic","Noto Sans CJK KR",sans-serif;color:#182441;background:#edf2fa;word-break:keep-all;overflow-wrap:anywhere}
+body{margin:0;min-height:100svh;display:grid;place-items:center;padding:36px 24px;background:radial-gradient(ellipse at 87% 15%,#fff,transparent 66%),radial-gradient(ellipse at 2% 99%,#d9e6fe,transparent 66%)}
+main{background:white;box-shadow:0 20px 65px -25px #233d7752,0 0 0 1px #28406a0d;border-radius:26px;display:grid;grid-template-columns:38% 62%;width:min(100%,930px);overflow:hidden}
+aside{position:relative;isolation:isolate;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;color:white;padding:37px 34px;background:radial-gradient(ellipse at 88% 44%,#415fa8 0%,transparent 65%),linear-gradient(145deg,#131e45 0%,#223d7a 66%,#172c56)}
+.brand{display:flex;gap:11px;align-items:center;font-size:1.04rem;font-weight:650;letter-spacing:.02em}
+.brand svg{width:36px}
+#sky{position:absolute;width:118%;left:-9%;top:46%;transform:translateY(-50%);z-index:-1}
+.dot{fill:#c6dcfc}.orbit{fill:none;stroke:#c8e6ff;stroke-width:1.1}
+#planet{fill:#f4f9ff;stroke:#27427a;stroke-width:4}
+aside.live #planet{fill:#66ffd1}
+.machine{font-size:.85rem;color:#d1e3ff;line-height:1.85}
+.machine strong{display:block;font-size:1rem;color:white}
+article{padding:42px clamp(28px,4vw,52px);min-width:0;align-self:center}
+#badge{display:inline-flex;align-items:center;gap:8px;font-size:.83rem;color:#51627f;font-weight:630}
+#badge:before{content:"";width:9px;height:9px;border-radius:50%;background:#8696b3}
+#badge.on:before{background:#078265;box-shadow:0 0 0 4px #dff7ec}#badge.err:before{background:#bf3b30}
+h1{font-size:clamp(1.55rem,3vw,2.07rem);letter-spacing:-.045em;line-height:1.3;margin:12px 0}
+p{line-height:1.65;font-size:.97rem;color:#4d5c75;margin:0 0 24px}
+fieldset{border:0;margin:0;padding:0;min-width:0}
+legend{font-size:.9rem;font-weight:700;padding:0 0 10px}
+.options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.options label{position:relative;cursor:pointer}.options input{position:absolute;opacity:0;width:1px}
+.options span{display:block;border:1px solid #8493ab;background:white;font-weight:600;text-align:center;padding:12px 0;border-radius:11px;color:#495979}
+.options input:checked+span{box-shadow:inset 0 0 0 1px #2451c6;border-color:#2451c6;color:#143ea9;background:#eef4ff}
+.options input:checked+span:before{content:"✓ ";font-weight:750}
+.facts{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:.85rem;color:#465873;padding:16px 0 18px;border-bottom:1px solid #e2e7f1}
+.facts b{color:#1f3969}
+.agree{display:flex;gap:11px;align-items:center;cursor:pointer;padding:20px 0;font-size:.92rem;font-weight:560;line-height:1.55}
+.agree input{width:20px;height:20px;margin:0;accent-color:#234fc4;flex-shrink:0}
+button{color:white;background:#234fc4;border:0;cursor:pointer;border-radius:12px;font:inherit;font-weight:680;padding:15px;width:100%;min-height:48px}
+button:hover{background:#153a9f}button:disabled{cursor:default;color:#52647d;background:#e0e7f2}
+:focus-visible,.options input:focus-visible+span{outline:3px solid #14716f;outline-offset:4px}
+small{display:block;font-size:.815rem;line-height:1.65;margin:16px 0 0;color:#50617a}
+details{margin:9px 0 0;color:#50617a;font-size:.8rem;line-height:1.7}
+summary{cursor:pointer;font-weight:650;color:#345288;padding:5px 0}
+#leave{margin-top:10px;color:#943026;background:white;min-height:36px;font-size:.88rem;padding:9px;border:1px solid #b77570}
+#leave:hover{background:#fff2f0} #leave:disabled{color:#596981;border-color:#bbc7d8}
+.stats{display:flex;gap:12px;flex-wrap:wrap;color:#4c5e7a;border-block:1px solid #d4ddec;padding:25px 0;margin:18px 0 25px;font-size:.9rem}
+.stats>div{flex:1;min-width:95px}
+.stats b{display:block;font-size:1.45rem;font-variant-numeric:tabular-nums;margin-top:8px;color:#172e5b}
+#desc.error{color:#9e241c}
+@media(max-width:720px){
+ body{padding:18px 12px;place-items:start center}main{max-width:535px;display:block;border-radius:19px}
+ aside{padding:20px 24px;min-height:125px;gap:18px}#sky{width:210px;left:auto;right:-24px;top:49%}
+ .brand{font-size:.95rem}.machine{font-size:.8rem;max-width:70%}.machine strong{font-size:.86rem}
+ article{padding:26px 24px}.facts{gap:6px 12px}p{margin-bottom:18px}.agree{padding:16px 0}
+}
+@media(max-width:430px){#sky{width:156px;right:-24px}.brand{gap:6px}.brand svg{width:28px}aside{padding:18px}article{padding:22px 18px}}
+@media(max-width:350px){#sky{display:none}.machine{max-width:100%}.options{gap:5px}}
+</style>
+</head>
+<body>
+<main>
+<aside>
+<div class="brand"><svg viewBox="0 0 36 30" aria-hidden="true" fill="none" stroke="#fff" stroke-width="2.3"><ellipse cx="18" cy="15" rx="17" ry="7" transform="rotate(-32 18 15)"/><circle cx="18" cy="15" r="9"/><circle cx="31" cy="6" r="3" stroke="none" fill="#87f3dc"/></svg>OMC Connect</div>
+<svg id="sky" viewBox="0 0 412 380" aria-hidden="true">
+<defs>
+ <radialGradient id="light"><stop stop-color="#aecfff" stop-opacity=".65"/><stop offset="1" stop-color="#99ccff" stop-opacity="0"/></radialGradient>
+ <linearGradient id="mist" x1=".3" y1=".1" x2=".55" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#8ebcff"/></linearGradient>
+ <pattern id="stars" patternUnits="userSpaceOnUse" width="38" height="38"><circle cx="10" cy="10" r="1.05" fill="#d4edff" opacity=".32"/></pattern>
+</defs>
+<circle cx="206" cy="184" r="179" fill="url(#light)"/>
+<rect width="100%" height="100%" fill="url(#stars)"/>
+<g class="orbit" transform="translate(206 188) rotate(-28)">
+ <ellipse rx="245" ry="112" opacity=".36" stroke-dasharray="3 6"/>
+ <ellipse rx="188" ry="85" opacity=".67"/>
+ <ellipse rx="138" ry="59" opacity=".65"/>
+ <circle class="dot" cx="-188" r="4"/><circle class="dot" cx="94" cy="-73.61" r="5"/>
+ <circle id="planet" cx="127" cy="62.7" r="10"/>
+</g>
+<circle class="orbit" cx="206" cy="188" r="111" opacity=".48"/>
+<path fill="url(#mist)" d="M158 226a31 31 0 0 1-3-62 50 50 0 0 1 96 8 27 27 0 0 1 3 54z"/>
+<path class="orbit" d="M89 256Q226 276 340 120" opacity=".95"/>
+<circle cx="146" cy="253" r="7" fill="#91f3e2"/><circle cx="146" cy="253" r="14" stroke="#91f3e2" stroke-width="1.2" fill="none" opacity=".55"/>
+<circle class="dot" cx="95" cy="188" r="4"/><circle class="dot" cx="206" cy="77" r="3"/>
+</svg>
+<div class="machine"><strong id="device">내 컴퓨터</strong><span id="session">기기 확인 중</span></div>
+</aside>
+<article>
+<div role="status" aria-live="polite"><span id="badge">준비 중</span><h1 id="heading">입체운행구름에 참여하기</h1><p id="desc">이 컴퓨터의 연결 상태를 확인하고 있습니다.</p></div>
+<form id="form" hidden>
+<fieldset><legend>참여 시간</legend>
+<div class="options">
+<label><input type="radio" name="minutes" value="5" checked><span>5분</span></label>
+<label><input type="radio" name="minutes" value="15"><span>15분</span></label>
+<label><input type="radio" name="minutes" value="60"><span>1시간</span></label>
+</div></fieldset>
+<div class="facts"><span>CPU 작업자 <b>1개</b></span><span>문서당 <b>64 KiB 이하</b></span><span>GPU <b>미사용</b></span></div>
+<label class="agree"><input id="agree" type="checkbox" required>이 컴퓨터에서 앱 전용 세션을 만들고 선택한 시간 동안 공개 문서 검증에 참여하는 데 동의합니다.</label>
+<button id="join" disabled>설치하고 참여하기</button>
+</form>
+<section id="active" hidden>
+<div class="stats"><div>남은 시간<b id="time">—</b></div><div>세션 검증 건수<b id="accepted">—</b></div><div>검증한 문서량<b id="amount">—</b></div></div>
+<button id="stop" type="button">참여 중단</button>
+</section>
+<small>이 화면을 숨기거나 닫으면 참여가 멈춥니다. 개인 파일을 읽지 않으며 전력과 데이터가 소모될 수 있습니다. 금전 보상은 없습니다.</small>
+<details><summary>설치 위치와 연결 정보</summary>
+관리자 권한과 자동 시작 없이 내 계정의 앱 목록에 OMC Connect를 추가합니다. Windows는 시작 메뉴, macOS는 사용자 응용 프로그램, Linux는 ~/.local/bin에 설치합니다.
+이 앱의 방문자 세션은 이 기기에 저장합니다. HOH(metahumotonic.com)에 공개 문서의 검증값과 소요 시간을 보냅니다. 운영체제와 코어 수는 이 화면에서만 사용합니다.
+작업당 최대 5초, 다음 작업까지 최소 10초입니다. 연결이 끊기면 서버의 마지막 참여 권한은 45초 뒤 만료됩니다. 탈퇴하면 이 앱의 방문자 세션을 해지하며 이미 확인한 결과는 유지됩니다.</details>
+<button id="leave" hidden>이 기기 탈퇴</button>
+</article>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const key=location.hash.slice(1)||sessionStorage.getItem('app');
+if(location.hash){sessionStorage.setItem('app',key);history.replaceState(null,'','/')}
+const phases={
+ ready:['참여 전','입체운행구름에 참여하기'],joining:['연결 중','참여 준비 중입니다'],
+ online:['참여 중','입체운행구름에 연결됐어요'],waiting:['참여 중','다음 작업 대기 중'],
+ verified:['서버 확인 완료','문서 검증 완료'],stopping:['중단 중','참여를 마무리합니다'],
+ paused:['중단됨','참여를 멈췄습니다'],leaving:['탈퇴 중','세션 해지 중입니다'],
+ left:['탈퇴 완료','연결을 해제했습니다'],error:['연결 확인 필요','참여를 계속할 수 없습니다']};
+let last='',until=0,serial=0,busy=false;
+function update(s){
+ const phase=s.Phase, running=['joining','online','waiting','verified','stopping','leaving'].includes(phase);
+ const live=['online','waiting','verified'].includes(phase);
+ $('device').textContent=s.Platform.replace('darwin','macOS').replace('linux','Linux').replace('windows','Windows')+' · '+s.Cores+' 스레드';
+ $('session').textContent=s.Session?'세션 '+s.Session:'전용 세션 없음';
+ if(phase!==last){
+  const [label,title]=phases[phase];$('badge').textContent=label;$('heading').textContent=title;
+  $('badge').className=live?'on':phase==='error'?'err':'';
+  document.querySelector('aside').classList.toggle('live',live);
+  $('form').hidden=running;$('active').hidden=!running;
+  $('agree').checked=false;$('join').disabled=true;
+  $('stop').disabled=phase==='stopping'||phase==='leaving';
+  if(phase==='joining')$('stop').focus();
+  if(['paused','left','error'].includes(phase)) $('agree').focus({preventScroll:true});
+  last=phase;
+ }
+ const msg=s.Message||'입운구가 보내는 공개 문서의 지문과 글자 수를 이 컴퓨터로 확인합니다.';
+ if($('desc').textContent!==msg)$('desc').textContent=msg;
+ $('desc').className=phase==='error'?'error':'';
+ $('join').textContent=s.Installed?'참여 시작':'설치하고 참여하기';
+ $('leave').hidden=!s.Session||running;
+ $('accepted').textContent=s.Accepted.toLocaleString('ko-KR');
+ $('amount').textContent=(s.VerifiedBytes/1024).toFixed(1)+' KiB';
+ until=s.Until;clock();
+}
+function clock(){const t=Math.max(0,Math.ceil((until-Date.now())/1000));$('time').textContent=until?Math.floor(t/60)+':'+String(t%60).padStart(2,'0'):'—'}
+const body=(action,more={})=>JSON.stringify({key,action,visible:!document.hidden,...more});
+async function send(action,extra){
+ const n=++serial;if(action!=='status')busy=true;
+ try{
+  const res=await fetch('/control',{method:'POST',headers:{'Content-Type':'application/json'},body:body(action,extra),signal:AbortSignal.timeout(4000)});
+  const s=await res.json();if(n===serial)update(s);
+ }catch(e){if(n===serial){
+   $('badge').textContent='앱 연결 끊김';$('heading').textContent='앱을 다시 열어 주세요';
+   $('desc').textContent='이 화면에서 참여 상태를 확인할 수 없습니다. 마지막 참여 권한은 갱신 없이 45초 뒤 만료됩니다.';
+   $('active').hidden=$('form').hidden=$('leave').hidden=true;last='';
+ }}finally{if(n===serial)busy=false}
+}
+$('agree').onchange=()=>$('join').disabled=!$('agree').checked;
+$('form').onsubmit=e=>{e.preventDefault();if(busy||!$('agree').checked||document.hidden)return;
+ $('join').disabled=true;send('join',{minutes:Number(new FormData($('form')).get('minutes')),consent:'hoh-omc-browser/1'})};
+$('stop').onclick=()=>{ $('stop').disabled=true;send('stop') };
+$('leave').onclick=()=>{if(!busy&&confirm('입운구 참여를 종료하고 이 앱의 방문자 세션을 해지할까요? 이전 검증 결과는 유지됩니다.'))send('leave')};
+function stop(){navigator.sendBeacon('/control',body('stop'))}
+document.addEventListener('visibilitychange',()=>document.hidden?stop():send('status'));
+window.addEventListener('pagehide',stop);
+setInterval(()=>{clock();if(!document.hidden&&!busy)send('status')},1500);
+send('status');
+</script>
+</body>
+</html>

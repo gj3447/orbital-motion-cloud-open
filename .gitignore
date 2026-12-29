@@ -2,3 +2,8 @@ __pycache__/
 *.pem
 .omc/
 my-node/
+/connect/omc-connect
+/connect/omc-connect.exe
+/connect/connect
+/connect/connect.exe
+/.omc-connect-release/
