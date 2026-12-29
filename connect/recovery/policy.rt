@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+// OMC Connect recovery. Inputs are local observations and *verified* releases.
+// 0 reject, 1 current, 2 deferred, 3 inspect package, 4 known bad startup.
+// A failed launch blocks only that version. Checking for a repair stays enabled.
+pub fn offer(running: u64, high: u64, offered: u64, same_bytes: u64, failed: u64, bucket: u64, rollout: u64) -> u64 {
+    if offered < running || offered < high { return 0; }
+    if offered == high && same_bytes == 0 { return 0; }
+    if offered == running { return 1; }
+    if offered == failed { return 4; }
+    if bucket >= rollout { return 2; }
+    3
+}
+
+// 1 download, 2 re-stage already authenticated bytes, 3 run the startup probe.
+// File content, execution permission and a successful probe are separate facts.
+pub fn cache(matches: u64, executable: u64) -> u64 {
+    if matches == 0 { return 1; }
+    if executable == 0 { return 2; }
+    3
+}
+
+pub fn ready(matches: u64, executable: u64, probed: u64, cancelled: u64) -> u64 {
+    if matches == 1 && executable == 1 && probed == 1 && cancelled == 0 { return 1; }
+    0
+}
+
+pub fn automatic(enabled: u64, installed: u64, checking: u64) -> u64 {
+    if enabled == 1 && installed == 1 && checking == 0 { return 1; }
+    0
+}
+
+// The activation list consists only of signed candidates above the launcher.
+// Failure of the pending candidate must not evict a working predecessor.
+pub fn launch(base: u64, candidate: u64, failed: u64, intact: u64) -> u64 {
+    if candidate <= base || candidate == failed || intact == 0 { return 0; }
+    1
+}
+
+// 1 confirmed, 2 previous, 0 built-in. Staging alone never promotes a release.
+pub fn retain(confirmed: u64, previous: u64, failed: u64, incoming: u64) -> u64 {
+    if confirmed > 0 && confirmed != failed && confirmed < incoming { return 1; }
+    if previous > 0 && previous != failed && previous < incoming { return 2; }
+    0
+}
+
+// Empty or unreadable records have generation zero. A separately saved valid
+// record survives an interrupted promotion. Prefer the highest authenticated
+// version and only then the most recent lifecycle event.
+pub fn recover(primary: u64, primary_seq: u64, backup: u64, backup_seq: u64) -> u64 {
+    if primary == 0 && backup == 0 { return 0; }
+    if backup > primary || (backup == primary && backup_seq > primary_seq) { return 2; }
+    1
+}
+
+// 0 no change, 1 confirm the running candidate, 2 mark its failed startup,
+// 3 confirm the predecessor. A detached process cannot change a newer release.
+pub fn event(is_current: u64, is_previous: u64, started: u64, already_healthy: u64) -> u64 {
+    if started == 0 {
+        if is_current == 1 { return 2; }
+        return 0;
+    }
+    if already_healthy == 1 { return 0; }
+    if is_current == 1 { return 1; }
+    if is_previous == 1 { return 3; }
+    0
+}

@@ -10,7 +10,7 @@ import (
 )
 
 func selfCheck() bool {
-	return len(page) > 0 && rank(version) >= 0 && measure("abc\n입운구 ☁") == (audit{"aa1a493a06ae8f695115f1f25e13c17d662afecca23b5e8db252c7ec689b1da8", 17, 9, 2})
+	return decide("ready", 1, 1, 1, 0) == 1 && decide("ready", 1, 1, 0, 0) == 0 && len(page) > 0 && rank(version) >= 0 && measure("abc\n입운구 ☁") == (audit{"aa1a493a06ae8f695115f1f25e13c17d662afecca23b5e8db252c7ec689b1da8", 17, 9, 2})
 }
 
 // Called before opening the local UI. A child opens the same UI and takes the
@@ -20,7 +20,7 @@ func dispatchInstalled(u *updater, noBrowser bool) (bool, bool) {
 	if err != nil || !runningFrom(base) {
 		return false, false
 	}
-	return u.dispatch(func(path string) bool {
+	return u.dispatchWith(func(path string) bool {
 		var args []string
 		if noBrowser {
 			args = []string{"--no-browser"}
@@ -32,7 +32,7 @@ func dispatchInstalled(u *updater, noBrowser bool) (bool, bool) {
 		err := c.Run()
 		// Do not reopen the UI on a later user-initiated kill or shutdown.
 		return err == nil || time.Since(start) > 10*time.Second
-	})
+	}, false)
 }
 
 func makeApp(r *remote, u *updater, fellBack bool) *app {
@@ -49,12 +49,12 @@ func makeApp(r *remote, u *updater, fellBack bool) *app {
 	}
 	if p, err := settings(u.dir); err != nil {
 		a.state.Automatic = false
-		a.state.Update = "업데이트 설정을 읽지 못했습니다."
+		a.state.Update = "업데이트 설정을 읽지 못했습니다. 자동 업데이트를 다시 선택해 주세요."
 	} else if installed || hasSettings(u.dir) {
 		a.state.Automatic = p.Automatic
 	}
 	if fellBack {
-		a.state.Update = "새 버전을 시작할 수 없어 설치본으로 복구했습니다."
+		a.state.Recovery = "새 버전을 시작할 수 없어 이전 버전으로 복구했습니다."
 	}
 	return a
 }
@@ -89,6 +89,13 @@ func (a *app) configureLocked(automatic bool) bool {
 		a.updateCancel()
 	}
 	return true
+}
+
+// A fallback changes which version runs, never the user's preference.
+func (a *app) autoCheckLocked() {
+	if decide("automatic", flagValue(a.state.Automatic), flagValue(a.state.Installed), flagValue(a.state.Checking)) == 1 {
+		a.checkLocked()
+	}
 }
 
 func (a *app) checkLocked() bool {

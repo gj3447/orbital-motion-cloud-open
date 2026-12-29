@@ -1,25 +1,33 @@
 # OMC Connect · 내 컴퓨터로 공개 문서 검증하기
 
-[실행 파일 내려받기](https://github.com/gj3447/orbital-motion-cloud-open/releases/tag/connect-v0.2.0)
+[실행 파일 내려받기](https://github.com/gj3447/orbital-motion-cloud-open/releases/tag/connect-v0.2.1)
 
 컴퓨터 한 대에서 프로그램 하나로 시작한다. 설치 후 화면에서 시간을 선택하면 입체운행구름이 공개한 문서를 이 컴퓨터의 CPU로 검산할 수 있다. 관리자 권한, SSH, 별도 회원 가입, AI 모델, Lean은 필요 없다. 인터넷과 최신 기본 브라우저가 필요하다.
 
 | 운영체제 | 일반 PC 또는 Intel Mac | ARM PC 또는 Apple Silicon Mac |
 |---|---|---|
-| Windows | [x64 실행 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.0/OMC-Connect-windows-amd64.exe) | [ARM64 실행 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.0/OMC-Connect-windows-arm64.exe) |
-| macOS | [Intel 앱 압축 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.0/OMC-Connect-macOS-amd64.zip) | [Apple Silicon 앱 압축 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.0/OMC-Connect-macOS-arm64.zip) |
-| Linux | [x64 실행 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.0/OMC-Connect-linux-amd64) | [ARM64 실행 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.0/OMC-Connect-linux-arm64) |
+| Windows | [x64 실행 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.1/OMC-Connect-windows-amd64.exe) | [ARM64 실행 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.1/OMC-Connect-windows-arm64.exe) |
+| macOS | [Intel 앱 압축 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.1/OMC-Connect-macOS-amd64.zip) | [Apple Silicon 앱 압축 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.1/OMC-Connect-macOS-arm64.zip) |
+| Linux | [x64 실행 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.1/OMC-Connect-linux-amd64) | [ARM64 실행 파일](https://github.com/gj3447/orbital-motion-cloud-open/releases/download/connect-v0.2.1/OMC-Connect-linux-arm64) |
 
-## 0.1.0에서 한 번 갱신하기
+## 0.2.1로 갱신하기
 
-기존 앱을 종료한다. 0.1.0에서 브라우저를 닫았다면 앱이 종료되기까지 약 2분이 걸린다. 위에서 새 파일을 받아 열고 **자동 업데이트**를 켠 상태로 **참여 없이 설치·갱신**을 누른다. 기존 공식 0.1.0 설치본만 교체하고, 방문자 세션은 유지한다. 이 작업은 CPU 기여를 시작하지 않는다. 이후에는 내려받았던 파일 대신 앱 목록의 OMC Connect를 연다.
+**0.2.0에서 자동 업데이트가 켜져 있다면** 설치된 앱을 열고 준비 완료가 표시된 뒤 앱을 종료하고 다시 연다. 제어 화면에서 버전이 0.2.1인지 확인한다. 이 버전이 정상 기동하면 기존 공식 0.2.0 실행기도 교체한다. Windows에서는 앱 종료 후 이전 파일의 잠금이 풀려야 마무리된다.
+
+**0.2.0이 이미 복구 화면에 멈췄거나, 자동 확인을 껐거나, 0.1.0이라면** 기존 앱을 종료하고 위의 0.2.1 파일을 직접 열어 **참여 없이 설치·갱신**을 누른다. 앱을 닫고도 이전 프로세스가 남았다면 종료까지 약 2분 기다린다. 방문자 세션은 그대로 두며 CPU 기여는 시작하지 않는다. 이후에는 앱 목록에서 OMC Connect를 연다.
 
 ## 자동 업데이트
 
 - 기본값은 켜짐이다. 설치할 때와 설치된 앱을 열 때 GitHub에서 배포 정보를 확인한다. 끄면 이후의 자동 확인을 중단한다. **지금 확인**으로 직접 확인할 수도 있다. 이미 검증을 마친 버전은 다음 실행 때 적용된다.
 - 앱 전용 공개키로 서명을 검증하고, 참여 정책과 작업 종류가 현재 범위와 같은지 확인한다. 더 높은 버전에서만 해당 운영체제와 CPU에 맞는 파일을 받는다. 배포 비율에 해당하는지는 기기에서 결정한다. 업데이트 요청에 HOH 세션과 기기 고유 번호를 첨부하지 않는다. GitHub는 다운로드 요청과 플랫폼별 파일명을 받는다.
 - 파일 크기와 SHA-256, 실행 파일 지문, 시작 전 자체 검사를 확인한 뒤 별도 위치에 저장한다. 작업 중에는 새 버전으로 전환하지 않는다. **준비 완료**가 보이면 작업을 마친 후 **앱 종료**를 누르고 앱 목록에서 다시 열어 왼쪽 버전을 확인한다. 실행하지 않는 동안 자동 시작하거나 업데이트를 확인하지 않는다.
-- 설치 시의 실행 파일이 새 버전을 검증해 여는 역할을 한다. 새 사본이 손상되거나 자체 검사가 실패하거나 실행 직후 오류가 나면 이전 검증본이나 처음 설치한 버전을 연다. 모든 실행 중 오류를 감지하는 기능은 없다. 네트워크 장애는 참여 시작을 막지 않는다. 새 권한이나 배포 키가 필요하면 수동 설치가 필요하다.
+- 설치 시의 실행 파일이 새 버전을 검증해 여는 역할을 한다. 새 사본이 손상되거나 자체 검사가 실패하거나 실행 직후 오류가 나면 마지막으로 시작에 성공한 사본이나 설치된 기본 실행기를 연다. 복구 후에도 자동 확인 설정을 따른다. 기동에 실패한 판본은 건너뛰고 다음 수정판을 기다린다. 모든 실행 중 오류를 감지하는 기능은 없다. 네트워크 장애는 참여 시작을 막지 않는다. 새 권한이나 배포 키가 필요하면 수동 설치가 필요하다.
+
+### 중단 뒤 복구
+
+실행 파일은 임시 위치에서 권한과 지문을 확인하고 자체 검사를 통과한 다음 옮긴다. 실행 권한만 사라진 사본은 확인한 바이트로 다시 만들고 최종 경로에서도 검사를 통과해야 준비 완료를 표시한다. 로컬 제어 화면이 시작된 이후에만 복구 대상으로 확정한다.
+
+설치 기록과 백업은 각각 서명된 배포 정보를 가리킨다. 하나가 손상되면 유효한 쪽을 읽어 복원한다. 두 기록 모두 확인할 수 없으면 남은 파일을 임의로 실행하지 않는다. 기본 실행기에서 새로 서명을 확인한 높은 버전을 받을 수 있다. 두 기록을 모두 잃은 경우 과거 최고 판본과 마지막 정상 실행 이력까지 복원할 수는 없다.
 
 ## 첫 참여
 
@@ -37,7 +45,7 @@
 
 ## 삭제와 다시 설치
 
-탈퇴 후 화면을 닫고 앱이 종료되면 아래 항목만 삭제한다. 화면 연결이 끊긴 프로그램은 유휴 상태에서 2분 뒤 종료한다. 저장된 업데이트와 설정도 지우려면 앱 전용 상태 폴더까지 삭제한다. 0.1.0 공식 배포와 일치하지 않는 기존 파일은 교체하지 않는다. 사용자 빌드 등으로 설치가 막히면 경로와 소유자를 먼저 확인한다.
+탈퇴 후 화면을 닫고 앱이 종료되면 아래 항목만 삭제한다. 화면 연결이 끊긴 프로그램은 유휴 상태에서 2분 뒤 종료한다. 저장된 업데이트와 설정도 지우려면 앱 전용 상태 폴더까지 삭제한다. 기존 실행기 교체는 확인한 공식 0.1.0과 0.2.0에 한정한다. 사용자 빌드 등으로 설치가 막히면 경로와 소유자를 먼저 확인한다.
 
 | 운영체제 | 실행 파일과 바로가기 | 앱 전용 상태 폴더 |
 |---|---|---|
@@ -49,12 +57,23 @@
 
 ## 소스에서 만들기
 
-Go 1.24 이상에서 이 폴더로 이동한다. 표준 라이브러리만 쓰며 앱 화면을 실행 파일에 내장한다. Go는 소스 빌드에만 필요하다.
+소스 빌드에는 Go 1.25 이상, Bash, Rust 도구와 `wasm32-unknown-unknown` 대상이 필요하다. 사용자는 배포 파일만 받으면 된다. [Rattle 원문](recovery/policy.rt)이 갱신 허용, 재시도, 복구본 선택과 기동 판정을 맡는다. [빌드](recovery/build.sh)는 같은 함수 본문에 호출 규약만 붙여 rustc로 WebAssembly를 만든다. 앱은 내장된 모듈만 [wazero](https://github.com/tetratelabs/wazero)로 실행한다. 파일·네트워크·서명 검증과 프로세스 실행은 Go가 담당한다.
 
 ```sh
+rustup target add wasm32-unknown-unknown
+go generate .
 go test ./...
 go build -trimpath -o omc-connect .
 go run package.go ../.omc-connect-release
 ```
 
-마지막 명령은 존재하지 않는 출력 폴더에 여섯 배포 파일과 체크섬을 만든다. 배포판은 Go 1.27.5로 빌드했다. 0.2.0의 설치 및 갱신은 Linux x64에서 실행했다. 다른 운영체제는 교차 빌드 및 파일 형식 검사 범위다. 서명된 배포 정보는 `channel.json`에 별도 게시한다. 단순 빌드나 커밋, 릴리스 업로드만으로 이미 설치된 앱에 배포되지 않는다.
+마지막 명령은 모듈을 다시 만들고 새 출력 폴더에 여섯 파일과 체크섬을 쓴다. 공식 배포 단계에서는 Linux x64에서 `RATTLE_HOME`을 검토한 Rattle 컴파일러의 루트로 지정한다. `go generate`가 컴파일러 지문과 MIR 생성을 확인한다. 다음 명령으로 직접 컴파일한 Rattle 프로그램과 앱의 이식 빌드를 비교한다.
+
+```sh
+export RATTLE_HOME=/path/to/rattle/rattle
+go generate .
+bash ../native/build.sh rattle connect-check
+OMC_RATTLE_CHECK="$PWD/../.omc/bin/connect-check" go test -count=1 -run TestRattleParity -v .
+```
+
+0.2.1은 Go 1.27.5로 빌드했다. 선택한 경계 입력의 실행 결과를 대조했으며 형식 증명을 수행하지 않았다. Linux x64에서 앱을 실행했다. 다른 플랫폼에서는 교차 빌드와 실행 파일 형식·CPU 대조 범위다. 공식 서명된 `channel.json`이 게시돼야 자동 배포가 시작된다.

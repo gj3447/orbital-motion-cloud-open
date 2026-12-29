@@ -40,6 +40,11 @@ func main() {
 	if len(os.Args) != 2 {
 		panic("expected a new directory")
 	}
+	// Regenerate before cross-compiling so the embedded policy cannot be stale.
+	gen := exec.Command("go", "generate", ".")
+	gen.Stdout = os.Stdout
+	gen.Stderr = os.Stderr
+	check(gen.Run())
 	dest := os.Args[1]
 	check(os.Mkdir(dest, 0755))
 	var sums strings.Builder

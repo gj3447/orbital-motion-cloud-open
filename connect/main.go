@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
@@ -26,6 +27,7 @@ import (
 var page []byte
 
 type view struct {
+	Recovery                string
 	Version, Update         string
 	Automatic, Checking     bool
 	Platform                string
@@ -294,10 +296,25 @@ func (a *app) watchdog(now time.Time) bool {
 // Reopen only this user's running instance. Never honor arbitrary launch URLs.
 var localAddress = regexp.MustCompile("^http://127[.]0[.]0[.]1:[0-9]{1,5}/#[A-Z2-7]{26}$")
 
+func checkLocalUI(host string) error {
+	c := http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := c.Get("http://" + host + "/")
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, int64(len(page)+1)))
+	if err != nil || res.StatusCode != 200 || string(body) != string(page) {
+		return errors.New("제어 화면 시작 실패")
+	}
+	return nil
+}
+
 func launch() error {
 	noBrowser := flag.Bool("no-browser", false, "Print the local address instead of opening the default browser")
 	self := flag.Bool("self-check", false, "Check the local worker without network access")
 	showVersion := flag.Bool("version", false, "Print the version and exit")
+	repair := flag.Bool("finish-launcher-repair", false, "Finish the verified Windows launcher transition")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
@@ -315,6 +332,9 @@ func launch() error {
 		return err
 	}
 	u := newUpdater(dir)
+	if *repair {
+		return finishRepair(u)
+	}
 	started, fellBack := dispatchInstalled(u, *noBrowser)
 	if started {
 		return nil
@@ -353,10 +373,30 @@ func launch() error {
 		return err
 	}
 	defer os.Remove(window)
-	a.mu.Lock()
-	if a.state.Automatic && !fellBack {
-		a.checkLocked()
+	if err := checkLocalUI(host); err != nil {
+		local.Close()
+		return err
 	}
+	// The local HTTP server and window are ready. Only now may the release
+	// become the fallback used by the next update.
+	if err := u.confirmRunning(); err != nil {
+		local.Close()
+		return err
+	}
+	a.mu.Lock()
+	if needsLauncherRepair(u) {
+		if runtime.GOOS == "windows" {
+			defer func() {
+				exe, err := os.Executable()
+				if err == nil {
+					_ = exec.Command(exe, "--finish-launcher-repair").Start()
+				}
+			}()
+		} else if err := repairLauncher(u); err != nil {
+			a.state.Recovery = "기존 실행기를 갱신하지 못했습니다. 앱 종료 후 새 설치 파일을 열어 주세요."
+		}
+	}
+	a.autoCheckLocked()
 	a.mu.Unlock()
 	if *noBrowser || openBrowser(address) != nil {
 		fmt.Println(address)

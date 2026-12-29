@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"time"
 )
 
@@ -19,7 +20,7 @@ var legacy = map[string]string{
 	"darwin-arm64":  "7171b71a8c853dee3c651527a4bd248c380f1e27375e98cce5de0040091a4262",
 }
 
-func putOrUpgrade(path string, data []byte, mode os.FileMode, prior string) error {
+func putOrUpgrade(path string, data []byte, mode os.FileMode, prior ...string) error {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		return put(path, data, mode)
@@ -34,7 +35,7 @@ func putOrUpgrade(path string, data []byte, mode os.FileMode, prior string) erro
 	if sum(old) == sum(data) {
 		return nil
 	}
-	if sum(old) != prior {
+	if !slices.Contains(prior, sum(old)) {
 		return os.ErrExist
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".connect-install-*")
@@ -91,12 +92,9 @@ func runningFrom(path string) bool {
 	return err == nil && dst.Mode().IsRegular() && os.SameFile(src, dst)
 }
 
-// A signed secondary executable must never replace the fixed entry point.
+// Slot identity requires a signed receipt, matching bytes and the running executable.
 func runningSlot(u *updater) bool {
-	s, err := readSlots(u.dir)
-	if err != nil {
-		return false
-	}
+	s := u.load()
 	for _, raw := range [][]byte{s.Current, s.Previous} {
 		m, e := verify(raw, u.key, time.Time{})
 		if e == nil && m.Version == version && runningFrom(m.path(u.dir)) && m.usable(u.dir) {
@@ -104,4 +102,82 @@ func runningSlot(u *updater) bool {
 		}
 	}
 	return false
+}
+
+// The first auto-updater (0.2.0) is itself the launcher. A signed, running
+// successor needs to retire that specific launcher, or its old fallback policy
+// would keep intercepting all later launches. These are executable hashes,
+// not archive hashes. No other installed software is replaced.
+var firstLauncher = map[string]string{
+	"linux-amd64":   "ffe0d836585857043d894b597b863acb4c99b375e13a3d93819087a2b3c42acb",
+	"linux-arm64":   "cd6902e011a6f50453b1a0596a5cfe9da5dd2342aa269304f262ed615a19fc5c",
+	"windows-amd64": "83e544989a647e475c402ac213fcfeb9ca99573420cda77404faebaf58ec7af5",
+	"windows-arm64": "b373d1739fa5c3b4c4deaf09294c9e765d8340ccf69d83249c3ba16b13ebe503",
+	"darwin-amd64":  "eff2c08da6e0c12ada8f2dc6e208af61f2563e27dc97ee2cf6ff6ef7f7f0f4c7",
+	"darwin-arm64":  "fe3b2f839af19fb47a12b54878a4960e7165e4e4fb344cffde1b8dcf63ac4c4c",
+}
+
+func needsLauncherRepair(u *updater) bool {
+	path, err := basePath()
+	if err != nil || runningFrom(path) {
+		return false
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxBinary {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	return err == nil && sum(data) == firstLauncher[platform] && runningSlot(u)
+}
+
+func repairLauncher(u *updater) error {
+	if !needsLauncherRepair(u) {
+		return nil
+	}
+	path, err := basePath()
+	if err != nil {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(exe)
+	if err != nil {
+		return err
+	}
+	s := u.load()
+	good := u.receipt(s.Healthy)
+	if good.Version != version || good.Assets[platform].Executable != sum(data) {
+		return rejected
+	}
+	if err = putOrUpgrade(path, data, 0700, firstLauncher[platform]); err != nil {
+		return err
+	}
+	if runtime.GOOS == "darwin" {
+		return putOrUpgrade(filepath.Join(filepath.Dir(filepath.Dir(path)), "Info.plist"), []byte(infoPlist), 0600,
+			"8f11e03e465bdceccc5d0071f211389c7ca53dec422358ec2eca40c5a7ecaa9b")
+	}
+	return nil
+}
+
+// Windows holds the old executable open until its child exits. A bounded
+// handoff after shutdown retries the same fixed path and verified identity.
+func finishRepair(u *updater) error {
+	if runtime.GOOS != "windows" {
+		return rejected
+	}
+	for i := 0; i < 40; i++ {
+		time.Sleep(250 * time.Millisecond)
+		owner, err := lock(filepath.Join(u.dir, "app.lock"))
+		if err != nil {
+			continue
+		}
+		err = repairLauncher(u)
+		owner.Close()
+		if err == nil {
+			return nil
+		}
+	}
+	return rejected
 }

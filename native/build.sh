@@ -29,6 +29,14 @@ rattle)
 portable) compile() { rustc --edition=2021 -O -C overflow-checks=on "rust/$1.rs" -o "$2"; } ;;
 *) echo 'usage: bash native/build.sh [rattle|portable]' >&2; exit 2 ;;
 esac
+if [[ ${2:-} == connect-check ]]; then
+    cp "$root/connect/recovery/"{policy,check}.rt .
+    cp policy.rt rust/policy.rs
+    sed '/^#!\[dialect(Rust)\]$/d' check.rt >rust/check.rs
+    compile check connect-check
+    mv -T connect-check "$dest/connect-check"
+    exit
+fi
 compile main omc-core & core=$!
 compile rules omc-rules & rules=$!
 rustc --edition=2021 -O rust/launch.rs -o omc-open

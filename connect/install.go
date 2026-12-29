@@ -36,6 +36,9 @@ func writePrivate(path string, data []byte) error {
 	}
 	defer os.Remove(f.Name())
 	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
 	closeErr := f.Close()
 	if err != nil {
 		return err
@@ -96,18 +99,18 @@ func installApp() error {
 	}
 	switch runtime.GOOS {
 	case "windows":
-		return putOrUpgrade(bin, data, 0700, legacy[platform])
+		return putOrUpgrade(bin, data, 0700, legacy[platform], firstLauncher[platform])
 	case "darwin":
 		dir := filepath.Join(home, "Applications", "OMC Connect.app", "Contents")
-		if err := putOrUpgrade(bin, data, 0700, legacy[platform]); err != nil {
+		if err := putOrUpgrade(bin, data, 0700, legacy[platform], firstLauncher[platform]); err != nil {
 			return err
 		}
-		return putOrUpgrade(filepath.Join(dir, "Info.plist"), []byte(infoPlist), 0600, "cf2e47561965ee30d726844890a795716090ea8ef1c5fb217bf0b92e62505174")
+		return putOrUpgrade(filepath.Join(dir, "Info.plist"), []byte(infoPlist), 0600, "cf2e47561965ee30d726844890a795716090ea8ef1c5fb217bf0b92e62505174", "8f11e03e465bdceccc5d0071f211389c7ca53dec422358ec2eca40c5a7ecaa9b")
 	case "linux":
 		if strings.ContainsAny(bin, "\n\r\u0060\u0024%\u0022\\") {
 			return errors.New("unsupported home path")
 		}
-		if err := putOrUpgrade(bin, data, 0700, legacy[platform]); err != nil {
+		if err := putOrUpgrade(bin, data, 0700, legacy[platform], firstLauncher[platform]); err != nil {
 			return err
 		}
 		shortcut := "[Desktop Entry]\nType=Application\nName=OMC Connect\nExec=\"" + bin + "\"\nTerminal=false\nCategories=Network;\n"

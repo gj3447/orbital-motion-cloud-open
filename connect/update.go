@@ -34,7 +34,7 @@ const publicHex = "9d5934c1b869a2188a25bd595c87331bf86a96f9cab64321175119060d351
 const platform = runtime.GOOS + "-" + runtime.GOARCH
 const maxBinary = 32 << 20
 
-var version = "0.2.0"
+var version = "0.2.1"
 var versionPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$`)
 var rejected = errors.New("업데이트 검증에 실패했습니다. 기존 버전을 유지합니다.")
 var offline = errors.New("업데이트 서버에 연결할 수 없습니다. 기존 버전을 유지합니다.")
@@ -182,7 +182,6 @@ func unpack(data []byte, a asset, mac bool) ([]byte, error) {
 	return data, nil
 }
 
-type slots struct{ Current, Previous []byte }
 type preferences struct {
 	Automatic bool
 	Bucket    int
@@ -199,19 +198,28 @@ func settings(dir string) (preferences, error) {
 	if os.IsNotExist(err) {
 		return p, nil
 	}
-	if err != nil || json.Unmarshal(data, &p) != nil || p.Bucket < 0 || p.Bucket >= 100 {
-		return p, rejected
+	if err != nil {
+		return preferences{}, err
 	}
+	var stored struct {
+		Automatic *bool
+		Bucket    *int
+	}
+	if json.Unmarshal(data, &stored) != nil || stored.Automatic == nil || stored.Bucket == nil || *stored.Bucket < 0 || *stored.Bucket >= 100 {
+		return preferences{}, rejected
+	}
+	p = preferences{Automatic: *stored.Automatic, Bucket: *stored.Bucket}
 	return p, nil
 }
 
 func saveSettings(dir string, enabled bool) (preferences, error) {
+	// Only an explicit local choice can replace unreadable preferences.
 	p, err := settings(dir)
-	if err != nil {
+	if err != nil && err != rejected {
 		return p, err
 	}
 	file := filepath.Join(dir, "updates.json")
-	if _, err := os.Lstat(file); os.IsNotExist(err) {
+	if err == rejected || !hasSettings(dir) {
 		b := make([]byte, 2)
 		if _, err := rand.Read(b); err != nil {
 			return p, err
@@ -221,18 +229,6 @@ func saveSettings(dir string, enabled bool) (preferences, error) {
 	p.Automatic = enabled
 	data, _ := json.Marshal(p)
 	return p, writePrivate(file, data)
-}
-
-func readSlots(dir string) (slots, error) {
-	var s slots
-	data, err := os.ReadFile(filepath.Join(dir, "installed.json"))
-	if os.IsNotExist(err) {
-		return s, nil
-	}
-	if err != nil || len(data) > 65536 || json.Unmarshal(data, &s) != nil {
-		return slots{}, rejected
-	}
-	return s, nil
 }
 
 func (m release) path(dir string) string {
@@ -269,93 +265,142 @@ type updater struct {
 
 func newUpdater(dir string) *updater { return &updater{dir, publicKey(), fetch, probe} }
 
-// A new slot becomes selectable only after the package and extracted executable
-// both match the signed record and an isolated local startup check passes.
+func executable(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && (runtime.GOOS == "windows" || info.Mode().Perm()&0100 != 0)
+}
+
+func (u *updater) ready(ctx context.Context, m release, path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBinary || ctx.Err() != nil {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	matches := err == nil && sum(raw) == m.Assets[platform].Executable
+	execOK := executable(path)
+	passed := matches && execOK && u.probe(path, m.Version)
+	return decide("ready", flagValue(matches), flagValue(execOK), flagValue(passed), flagValue(ctx.Err() != nil)) == 1
+}
+
+// Set permissions before the file becomes visible at its final name. A crash
+// can leave a temporary file but cannot expose a half-installed executable.
+func (u *updater) stage(ctx context.Context, m release, data []byte) error {
+	f, err := os.CreateTemp(u.dir, ".connect-stage-*.exe")
+	if err != nil {
+		return rejected
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Chmod(0700)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closed := f.Close()
+	if err != nil || closed != nil || !u.ready(ctx, m, f.Name()) {
+		return rejected
+	}
+	if err = os.Rename(f.Name(), m.path(u.dir)); err != nil {
+		return rejected
+	}
+	return nil
+}
+
 func (u *updater) check(ctx context.Context, bucket int) (string, error) {
 	raw, err := u.get(ctx, channelURL, 16384)
 	if err != nil {
 		return "", err
 	}
 	m, err := verify(raw, u.key, time.Now())
-	if err != nil {
-		return "", err
-	}
-	saved, err := readSlots(u.dir)
-	if err != nil {
-		return "", err
-	}
-	old, oldErr := verify(saved.Current, u.key, time.Time{})
-	if len(saved.Current) > 0 && oldErr != nil {
+	if err != nil || bucket < 0 || bucket >= 100 {
 		return "", rejected
 	}
-	if rank(m.Version) < rank(version) || rank(m.Version) < rank(old.Version) {
+	if err := u.reconcile(); err != nil {
 		return "", rejected
 	}
-	if m.Version == version {
-		return "최신 버전입니다.", nil
-	}
-	if bucket >= m.Rollout {
-		return "단계별 배포를 기다리고 있습니다.", nil
-	}
-	if m.Version == old.Version {
-		if m.Assets[platform] != old.Assets[platform] {
-			return "", rejected
-		}
-		if m.usable(u.dir) {
-			return "v" + m.Version + " 준비 완료 · 다음 실행에 적용", nil
-		}
-	}
+	saved := u.load()
+	old := u.receipt(saved.Current)
+	failed := u.receipt(saved.Failed)
 	a := m.Assets[platform]
-	data, err := u.get(ctx, releases+m.Version+"/"+assetName(runtime.GOOS, runtime.GOARCH), a.Bytes)
-	if err != nil {
-		return "", err
-	}
-	binary, err := unpack(data, a, runtime.GOOS == "darwin")
-	if err != nil || ctx.Err() != nil {
+	switch decide("offer", number(version), number(old.Version), number(m.Version),
+		flagValue(a == old.Assets[platform]), number(failed.Version), uint64(bucket), uint64(m.Rollout)) {
+	case 1:
+		return "최신 버전입니다.", nil
+	case 2:
+		return "단계별 배포를 기다리고 있습니다.", nil
+	case 3:
+	case 4:
+		return "시작에 실패한 버전입니다. 다음 수정판을 기다립니다.", nil
+	default:
 		return "", rejected
 	}
 	path := m.path(u.dir)
-	if !m.usable(u.dir) {
-		if err := writePrivate(path, binary); err != nil {
+	switch decide("cache", flagValue(m.usable(u.dir)), flagValue(executable(path))) {
+	case 1:
+		data, err := u.get(ctx, releases+m.Version+"/"+assetName(runtime.GOOS, runtime.GOARCH), a.Bytes)
+		if err != nil {
+			return "", err
+		}
+		binary, err := unpack(data, a, runtime.GOOS == "darwin")
+		if err != nil || ctx.Err() != nil {
 			return "", rejected
 		}
-		if err := os.Chmod(path, 0700); err != nil {
+		if err := u.stage(ctx, m, binary); err != nil {
+			return "", err
+		}
+	case 2:
+		// Repair only authenticated bytes, by replacing rather than chmod'ing
+		// an existing inode. No download is needed for a permissions-only fault.
+		data, err := os.ReadFile(path)
+		if err != nil || sum(data) != a.Executable || ctx.Err() != nil {
 			return "", rejected
 		}
-	}
-	if !m.usable(u.dir) || !u.probe(path, m.Version) || ctx.Err() != nil {
+		if err := u.stage(ctx, m, data); err != nil {
+			return "", err
+		}
+	case 3:
+	default:
 		return "", rejected
 	}
-	next := slots{Current: raw, Previous: saved.Previous}
-	if old.Version != m.Version && oldErr == nil && old.usable(u.dir) {
-		next.Previous = saved.Current
-	}
-	encoded, _ := json.Marshal(next)
-	if err := writePrivate(filepath.Join(u.dir, "installed.json"), encoded); err != nil {
+	if !u.ready(ctx, m, path) {
 		return "", rejected
 	}
-	// Only the application's obsolete signed copy may be removed.
-	stale, e := verify(saved.Previous, u.key, time.Time{})
-	if e == nil && stale.path(u.dir) != path && stale.path(u.dir) != old.path(u.dir) && !bytes.Equal(next.Previous, saved.Previous) && stale.Version != version {
-		os.Remove(stale.path(u.dir))
+	if err := u.saveCandidate(saved, raw, m); err != nil {
+		return "", err
 	}
 	return "v" + m.Version + " 준비 완료 · 다음 실행에 적용", nil
 }
 
-// The launcher never rewrites itself. A damaged or unstartable version falls
-// back to the previous verified slot, then to the original installed binary.
+// The real UI confirms itself. An in-process runner reports readiness directly.
 func (u *updater) dispatch(run func(string) bool) (started, failed bool) {
-	s, err := readSlots(u.dir)
-	if err != nil {
-		return false, true
+	return u.dispatchWith(run, true)
+}
+func (u *updater) dispatchWith(run func(string) bool, confirmOnReturn bool) (started, failed bool) {
+	s := u.load()
+	if len(s.Current) == 0 {
+		_, err := os.Lstat(filepath.Join(u.dir, "installed.json"))
+		return false, !os.IsNotExist(err)
 	}
+	blocked := number(u.receipt(s.Failed).Version)
 	for _, raw := range [][]byte{s.Current, s.Previous} {
 		if len(raw) == 0 {
 			continue
 		}
-		m, err := verify(raw, u.key, time.Time{})
-		if err == nil && rank(m.Version) > rank(version) && m.usable(u.dir) && u.probe(m.path(u.dir), m.Version) && run(m.path(u.dir)) {
-			return true, failed
+		m := u.receipt(raw)
+		if number(m.Version) <= number(version) {
+			continue
+		}
+		if decide("launch", number(version), number(m.Version), blocked, flagValue(m.usable(u.dir))) == 1 &&
+			u.ready(context.Background(), m, m.path(u.dir)) {
+			if run(m.path(u.dir)) {
+				if confirmOnReturn {
+					_ = u.remember(raw, true)
+				}
+				return true, failed
+			}
+			// A missing execute bit is repairable. Only a failed real launch
+			// quarantines this version, not a failed preflight.
+			_ = u.remember(raw, false)
 		}
 		failed = true
 	}

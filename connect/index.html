@@ -153,7 +153,7 @@ function update(s){
  $('check').disabled=s.Checking;
  $('quit').hidden=running||s.Checking;
  $('auto').disabled=running&&!installed;
- const notice=s.Update||(installed?(s.Automatic?'다음 실행 시 새 버전을 확인합니다.':'자동 확인이 꺼져 있습니다.'):($('auto').checked?'설치하면 GitHub에서 새 버전을 확인합니다.':'자동 확인을 사용하지 않습니다.'));
+ const notice=(s.Recovery?s.Recovery+' ':'')+(s.Update||(installed?(s.Automatic?'다음 실행 시 새 버전을 확인합니다.':'자동 확인이 꺼져 있습니다.'):($('auto').checked?'설치하면 GitHub에서 새 버전을 확인합니다.':'자동 확인을 사용하지 않습니다.')));
  if($('notice').textContent!==notice)$('notice').textContent=notice;
  const live=['online','waiting','verified'].includes(phase);
  $('device').textContent=s.Platform.replace('darwin','macOS').replace('linux','Linux').replace('windows','Windows')+' · '+s.Cores+' 스레드';

@@ -7,3 +7,4 @@ my-node/
 /connect/connect
 /connect/connect.exe
 /.omc-connect-release/
+/connect/recovery/policy.wasm

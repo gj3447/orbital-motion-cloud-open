@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+mod policy;
+use std::io::BufRead;
+
+fn main() {
+    for row in std::io::stdin().lock().lines() {
+        let row = row.unwrap();
+        let mut fields = row.split_whitespace();
+        let name = fields.next().unwrap();
+        let a: Vec<u64> = fields.map(|x| x.parse::<u64>().unwrap()).collect();
+        let value = match name {
+            "offer" => policy::offer(a[0],a[1],a[2],a[3],a[4],a[5],a[6]),
+            "cache" => policy::cache(a[0],a[1]),
+            "ready" => policy::ready(a[0],a[1],a[2],a[3]),
+            "automatic" => policy::automatic(a[0],a[1],a[2]),
+            "launch" => policy::launch(a[0],a[1],a[2],a[3]),
+            "retain" => policy::retain(a[0],a[1],a[2],a[3]),
+            "recover" => policy::recover(a[0],a[1],a[2],a[3]),
+            "event" => policy::event(a[0],a[1],a[2],a[3]),
+            _ => panic!("unknown recovery function")
+        };
+        println!("{}",value);
+    }
+}
