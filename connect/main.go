@@ -26,6 +26,8 @@ import (
 var page []byte
 
 type view struct {
+	Version, Update         string
+	Automatic, Checking     bool
 	Platform                string
 	Cores                   int
 	Phase, Message, Session string
@@ -35,6 +37,10 @@ type view struct {
 }
 
 type app struct {
+	quit          bool
+	updater       *updater
+	updateCancel  context.CancelFunc
+	updateDone    chan struct{}
 	mu            sync.Mutex
 	server        *remote
 	state         view
@@ -45,11 +51,14 @@ type app struct {
 }
 
 func (a *app) snapshot() view { a.mu.Lock(); defer a.mu.Unlock(); return a.state }
-func (a *app) start(minutes int, consent string) bool {
+func (a *app) start(minutes int, consent string, automatic ...bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.done != nil || consent != policy || (minutes != 5 && minutes != 15 && minutes != 60) {
+	if a.quit || a.done != nil || consent != policy || (minutes != 5 && minutes != 15 && minutes != 60) {
 		return false
+	}
+	if len(automatic) > 0 && !a.state.Installed {
+		a.state.Automatic = automatic[0]
 	}
 	a.visible = time.Now()
 	a.state.Phase = "joining"
@@ -103,7 +112,7 @@ func (a *app) update(ctx context.Context, v reply, phase, message string) {
 
 func (a *app) run(ctx context.Context) {
 	r := a.server
-	if measure("abc\n입운구 ☁") != (audit{"aa1a493a06ae8f695115f1f25e13c17d662afecca23b5e8db252c7ec689b1da8", 17, 9, 2}) {
+	if !selfCheck() {
 		a.finish("error", "이 컴퓨터의 검산 시험이 실패했습니다.")
 		return
 	}
@@ -112,7 +121,10 @@ func (a *app) run(ctx context.Context) {
 		return
 	}
 	a.mu.Lock()
-	a.state.Installed = true
+	if !a.state.Installed {
+		a.state.Installed = true
+		a.configureLocked(a.state.Automatic)
+	}
 	a.mu.Unlock()
 	if ctx.Err() != nil {
 		a.finish("paused", "참여 요청을 취소했습니다.")
@@ -194,6 +206,7 @@ func (a *app) forget() bool {
 }
 
 type action struct {
+	Automatic            bool
 	Key, Action, Consent string
 	Minutes              int
 	Visible              bool
@@ -234,7 +247,26 @@ func (a *app) handler(host, key string) http.HandlerFunc {
 		switch cmd.Action {
 		case "status":
 		case "join":
-			ok = cmd.Visible && a.start(cmd.Minutes, cmd.Consent)
+			ok = cmd.Visible && a.start(cmd.Minutes, cmd.Consent, cmd.Automatic)
+		case "install":
+			ok = cmd.Visible && a.installOnly(cmd.Automatic)
+		case "automatic":
+			a.mu.Lock()
+			ok = cmd.Visible && a.state.Installed && a.configureLocked(cmd.Automatic)
+			a.mu.Unlock()
+		case "check":
+			a.mu.Lock()
+			ok = cmd.Visible && a.checkLocked()
+			a.mu.Unlock()
+		case "quit":
+			a.mu.Lock()
+			ok = cmd.Visible && a.done == nil && !a.state.Checking
+			if ok {
+				a.quit = true
+				a.state.Phase = "closed"
+				a.state.Message = "앱이 종료됐습니다. 설치한 OMC Connect를 다시 열면 준비한 버전을 사용합니다."
+			}
+			a.mu.Unlock()
 		case "stop":
 			a.stop()
 		case "leave":
@@ -256,7 +288,7 @@ func (a *app) watchdog(now time.Time) bool {
 	if a.cancel != nil && now.Sub(a.visible) > 6*time.Second {
 		a.cancel()
 	}
-	return a.done == nil && now.Sub(a.seen) > 2*time.Minute
+	return a.done == nil && !a.state.Checking && (a.quit || now.Sub(a.seen) > 2*time.Minute)
 }
 
 // Reopen only this user's running instance. Never honor arbitrary launch URLs.
@@ -264,10 +296,28 @@ var localAddress = regexp.MustCompile("^http://127[.]0[.]0[.]1:[0-9]{1,5}/#[A-Z2
 
 func launch() error {
 	noBrowser := flag.Bool("no-browser", false, "Print the local address instead of opening the default browser")
+	self := flag.Bool("self-check", false, "Check the local worker without network access")
+	showVersion := flag.Bool("version", false, "Print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return nil
+	}
+	if *self {
+		if !selfCheck() {
+			return errors.New("self-check failed")
+		}
+		fmt.Println(version, platform, policy, scope)
+		return nil
+	}
 	dir, err := configDir()
 	if err != nil {
 		return err
+	}
+	u := newUpdater(dir)
+	started, fellBack := dispatchInstalled(u, *noBrowser)
+	if started {
+		return nil
 	}
 	window := filepath.Join(dir, "window")
 	file, err := lock(filepath.Join(dir, "app.lock"))
@@ -286,12 +336,7 @@ func launch() error {
 	if err != nil {
 		return err
 	}
-	a := &app{server: server, install: installApp, seen: time.Now(),
-		state: view{Phase: "ready", Platform: runtime.GOOS + " / " + runtime.GOARCH, Cores: runtime.NumCPU()}}
-	if server.id.valid() {
-		a.state.Session = server.id.Session[:10]
-		a.state.Installed = true
-	}
+	a := makeApp(server, u, fellBack)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -308,6 +353,11 @@ func launch() error {
 		return err
 	}
 	defer os.Remove(window)
+	a.mu.Lock()
+	if a.state.Automatic && !fellBack {
+		a.checkLocked()
+	}
+	a.mu.Unlock()
 	if *noBrowser || openBrowser(address) != nil {
 		fmt.Println(address)
 	}
@@ -329,6 +379,15 @@ loop:
 		}
 	}
 	local.Close()
+	a.mu.Lock()
+	if a.updateCancel != nil {
+		a.updateCancel()
+	}
+	updates := a.updateDone
+	a.mu.Unlock()
+	if updates != nil {
+		<-updates
+	}
 	if done := a.stop(); done != nil {
 		<-done
 	}

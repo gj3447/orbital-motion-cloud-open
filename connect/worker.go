@@ -23,7 +23,8 @@ const origin = "https://metahumotonic.com"
 const policy = "hoh-omc-browser/1"
 const interval = 10 * time.Second
 const lease = 45 * time.Second
-const agent = "OMC-Connect/0.1 (+https://github.com/gj3447/orbital-motion-cloud-open)"
+
+var agent = "OMC-Connect/" + version + " (+https://github.com/gj3447/orbital-motion-cloud-open)"
 
 var (
 	word         = regexp.MustCompile("^[0-9a-f]{64}$")

@@ -56,6 +56,17 @@ summary{cursor:pointer;font-weight:650;color:#345288;padding:5px 0}
 }
 @media(max-width:430px){#sky{width:156px;right:-24px}.brand{gap:6px}.brand svg{width:28px}aside{padding:18px}article{padding:22px 18px}}
 @media(max-width:350px){#sky{display:none}.machine{max-width:100%}.options{gap:5px}}
+
+#updates{margin:16px 0 0;border-top:1px solid #dbe2ed;padding-top:12px;color:#405479;font-size:.86rem;line-height:1.55}
+#updates div{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}
+#updates label{display:flex;gap:8px;align-items:center;padding:7px 0;cursor:pointer;font-weight:650}
+#auto{accent-color:#234fc4;width:18px;height:18px;margin:0}
+#updates button{width:auto;min-height:36px;padding:6px 9px;background:#eef4ff;color:#1b409e;font-size:.84rem;border-radius:8px}
+#updates button:hover{background:#dce8ff}
+#updates button:disabled{color:#52647d;background:#e0e7f2}
+#updates #quit{margin-left:auto;color:#445572;background:transparent}
+#notice{display:block;margin:4px 0 0}
+#version{color:#bccff3;font-size:.82rem;display:block}
 </style>
 </head>
 <body>
@@ -83,7 +94,7 @@ summary{cursor:pointer;font-weight:650;color:#345288;padding:5px 0}
 <circle cx="146" cy="253" r="7" fill="#91f3e2"/><circle cx="146" cy="253" r="14" stroke="#91f3e2" stroke-width="1.2" fill="none" opacity=".55"/>
 <circle class="dot" cx="95" cy="188" r="4"/><circle class="dot" cx="206" cy="77" r="3"/>
 </svg>
-<div class="machine"><strong id="device">내 컴퓨터</strong><span id="session">기기 확인 중</span></div>
+<div class="machine"><strong id="device">내 컴퓨터</strong><span id="session">기기 확인 중</span><span id="version"></span></div>
 </aside>
 <article>
 <div role="status" aria-live="polite"><span id="badge">준비 중</span><h1 id="heading">입체운행구름에 참여하기</h1><p id="desc">이 컴퓨터의 연결 상태를 확인하고 있습니다.</p></div>
@@ -102,9 +113,18 @@ summary{cursor:pointer;font-weight:650;color:#345288;padding:5px 0}
 <div class="stats"><div>남은 시간<b id="time">—</b></div><div>세션 검증 건수<b id="accepted">—</b></div><div>검증한 문서량<b id="amount">—</b></div></div>
 <button id="stop" type="button">참여 중단</button>
 </section>
+<section id="updates" hidden aria-label="버전 관리">
+<div>
+<label><input type="checkbox" id="auto" checked>자동 업데이트</label>
+<button id="only" type="button">참여 없이 설치·갱신</button>
+<button id="check" type="button" hidden>지금 확인</button>
+<button id="quit" type="button">앱 종료</button>
+</div>
+<span id="notice" role="status"></span>
+</section>
 <small>이 화면을 숨기거나 닫으면 참여가 멈춥니다. 개인 파일을 읽지 않으며 전력과 데이터가 소모될 수 있습니다. 금전 보상은 없습니다.</small>
 <details><summary>설치 위치와 연결 정보</summary>
-관리자 권한과 자동 시작 없이 내 계정의 앱 목록에 OMC Connect를 추가합니다. Windows는 시작 메뉴, macOS는 사용자 응용 프로그램, Linux는 ~/.local/bin에 설치합니다.
+자동 업데이트를 켜면 설치와 앱 시작 시 GitHub에서 공식 배포 정보를 확인합니다. 새 버전은 서명과 파일을 검증한 뒤 다음 실행에 적용합니다. 설정을 끄면 이후 자동 확인을 멈춥니다. 관리자 권한과 자동 시작 없이 내 계정의 앱 목록에 OMC Connect를 추가합니다. Windows는 시작 메뉴, macOS는 사용자 응용 프로그램, Linux는 ~/.local/bin에 설치합니다.
 이 앱의 방문자 세션은 이 기기에 저장합니다. HOH(metahumotonic.com)에 공개 문서의 검증값과 소요 시간을 보냅니다. 운영체제와 코어 수는 이 화면에서만 사용합니다.
 작업당 최대 5초, 다음 작업까지 최소 10초입니다. 연결이 끊기면 서버의 마지막 참여 권한은 45초 뒤 만료됩니다. 탈퇴하면 이 앱의 방문자 세션을 해지하며 이미 확인한 결과는 유지됩니다.</details>
 <button id="leave" hidden>이 기기 탈퇴</button>
@@ -114,15 +134,27 @@ summary{cursor:pointer;font-weight:650;color:#345288;padding:5px 0}
 const $=id=>document.getElementById(id);
 const key=location.hash.slice(1)||sessionStorage.getItem('app');
 if(location.hash){sessionStorage.setItem('app',key);history.replaceState(null,'','/')}
-const phases={
+const phases={closed:['종료','화면을 닫아 주세요'],
  ready:['참여 전','입체운행구름에 참여하기'],joining:['연결 중','참여 준비 중입니다'],
  online:['참여 중','입체운행구름에 연결됐어요'],waiting:['참여 중','다음 작업 대기 중'],
  verified:['서버 확인 완료','문서 검증 완료'],stopping:['중단 중','참여를 마무리합니다'],
  paused:['중단됨','참여를 멈췄습니다'],leaving:['탈퇴 중','세션 해지 중입니다'],
  left:['탈퇴 완료','연결을 해제했습니다'],error:['연결 확인 필요','참여를 계속할 수 없습니다']};
-let last='',until=0,serial=0,busy=false;
+let last='',until=0,serial=0,busy=false,installed=false,closed=false,initialized=false;
 function update(s){
  const phase=s.Phase, running=['joining','online','waiting','verified','stopping','leaving'].includes(phase);
+ closed=phase==='closed';
+ $('updates').hidden=closed;
+ $('version').textContent='OMC Connect v'+s.Version;
+ if(!initialized||s.Installed)$('auto').checked=s.Automatic;
+ initialized=true;installed=s.Installed;
+ $('only').hidden=installed||running;
+ $('check').hidden=!installed;
+ $('check').disabled=s.Checking;
+ $('quit').hidden=running||s.Checking;
+ $('auto').disabled=running&&!installed;
+ const notice=s.Update||(installed?(s.Automatic?'다음 실행 시 새 버전을 확인합니다.':'자동 확인이 꺼져 있습니다.'):($('auto').checked?'설치하면 GitHub에서 새 버전을 확인합니다.':'자동 확인을 사용하지 않습니다.'));
+ if($('notice').textContent!==notice)$('notice').textContent=notice;
  const live=['online','waiting','verified'].includes(phase);
  $('device').textContent=s.Platform.replace('darwin','macOS').replace('linux','Linux').replace('windows','Windows')+' · '+s.Cores+' 스레드';
  $('session').textContent=s.Session?'세션 '+s.Session:'전용 세션 없음';
@@ -130,7 +162,7 @@ function update(s){
   const [label,title]=phases[phase];$('badge').textContent=label;$('heading').textContent=title;
   $('badge').className=live?'on':phase==='error'?'err':'';
   document.querySelector('aside').classList.toggle('live',live);
-  $('form').hidden=running;$('active').hidden=!running;
+  $('form').hidden=running||closed;$('active').hidden=!running;
   $('agree').checked=false;$('join').disabled=true;
   $('stop').disabled=phase==='stopping'||phase==='leaving';
   if(phase==='joining')$('stop').focus();
@@ -141,15 +173,15 @@ function update(s){
  if($('desc').textContent!==msg)$('desc').textContent=msg;
  $('desc').className=phase==='error'?'error':'';
  $('join').textContent=s.Installed?'참여 시작':'설치하고 참여하기';
- $('leave').hidden=!s.Session||running;
+ $('leave').hidden=!s.Session||running||closed;
  $('accepted').textContent=s.Accepted.toLocaleString('ko-KR');
  $('amount').textContent=(s.VerifiedBytes/1024).toFixed(1)+' KiB';
  until=s.Until;clock();
 }
 function clock(){const t=Math.max(0,Math.ceil((until-Date.now())/1000));$('time').textContent=until?Math.floor(t/60)+':'+String(t%60).padStart(2,'0'):'—'}
-const body=(action,more={})=>JSON.stringify({key,action,visible:!document.hidden,...more});
+const body=(action,more={})=>JSON.stringify({key,action,visible:!document.hidden,automatic:$('auto').checked,...more});
 async function send(action,extra){
- const n=++serial;if(action!=='status')busy=true;
+ if(closed)return;const n=++serial;if(action!=='status')busy=true;
  try{
   const res=await fetch('/control',{method:'POST',headers:{'Content-Type':'application/json'},body:body(action,extra),signal:AbortSignal.timeout(4000)});
   const s=await res.json();if(n===serial)update(s);
@@ -162,12 +194,16 @@ async function send(action,extra){
 $('agree').onchange=()=>$('join').disabled=!$('agree').checked;
 $('form').onsubmit=e=>{e.preventDefault();if(busy||!$('agree').checked||document.hidden)return;
  $('join').disabled=true;send('join',{minutes:Number(new FormData($('form')).get('minutes')),consent:'hoh-omc-browser/1'})};
+$('auto').onchange=()=>{if(installed)send('automatic');else $('notice').textContent=$('auto').checked?'설치하면 GitHub에서 새 버전을 확인합니다.':'자동 확인을 사용하지 않습니다.'};
+$('only').onclick=()=>{if(!busy)send('install')};
+$('check').onclick=()=>{if(!busy)send('check')};
+$('quit').onclick=()=>{if(!busy)send('quit')};
 $('stop').onclick=()=>{ $('stop').disabled=true;send('stop') };
 $('leave').onclick=()=>{if(!busy&&confirm('입운구 참여를 종료하고 이 앱의 방문자 세션을 해지할까요? 이전 검증 결과는 유지됩니다.'))send('leave')};
-function stop(){navigator.sendBeacon('/control',body('stop'))}
+function stop(){if(!closed)navigator.sendBeacon('/control',body('stop'))}
 document.addEventListener('visibilitychange',()=>document.hidden?stop():send('status'));
 window.addEventListener('pagehide',stop);
-setInterval(()=>{clock();if(!document.hidden&&!busy)send('status')},1500);
+setInterval(()=>{clock();if(!closed&&!document.hidden&&!busy)send('status')},1500);
 send('status');
 </script>
 </body>
