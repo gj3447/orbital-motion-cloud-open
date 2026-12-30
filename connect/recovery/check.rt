@@ -13,10 +13,12 @@ fn main() {
             "cache" => policy::cache(a[0],a[1]),
             "ready" => policy::ready(a[0],a[1],a[2],a[3]),
             "automatic" => policy::automatic(a[0],a[1],a[2]),
-            "launch" => policy::launch(a[0],a[1],a[2],a[3]),
             "retain" => policy::retain(a[0],a[1],a[2],a[3]),
             "recover" => policy::recover(a[0],a[1],a[2],a[3]),
-            "event" => policy::event(a[0],a[1],a[2],a[3]),
+            "launcher" => policy::launcher(a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7]),
+            "startup" => policy::startup(a[0],a[1],a[2],a[3],a[4]),
+            "mirror" => policy::mirror(a[0],a[1],a[2],a[3],a[4],a[5],a[6]),
+            "outcome" => policy::outcome(a[0],a[1],a[2]),
             _ => panic!("unknown recovery function")
         };
         println!("{}",value);

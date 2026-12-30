@@ -27,9 +27,11 @@ func TestRattleParity(t *testing.T) {
 		name    string
 		domains []int
 	}{
+		{"startup", []int{2, 2, 2, 2, 2}}, {"mirror", []int{3, 2, 3, 3, 2, 3, 2}},
+		{"outcome", []int{5, 2, 2}}, {"launcher", []int{2, 3, 3, 3, 3, 3, 3, 16}},
 		{"offer", []int{4, 4, 4, 2, 4, 3, 3}}, {"cache", []int{2, 2}}, {"ready", []int{2, 2, 2, 2}},
-		{"automatic", []int{2, 2, 2}}, {"launch", []int{4, 4, 4, 2}}, {"retain", []int{4, 4, 4, 4}},
-		{"recover", []int{4, 4, 4, 4}}, {"event", []int{2, 2, 2, 2}},
+		{"automatic", []int{2, 2, 2}}, {"retain", []int{4, 4, 4, 4}},
+		{"recover", []int{4, 4, 4, 4}},
 	} {
 		var add func([]uint64)
 		add = func(args []uint64) {

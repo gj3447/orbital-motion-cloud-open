@@ -95,7 +95,7 @@ func runningFrom(path string) bool {
 // Slot identity requires a signed receipt, matching bytes and the running executable.
 func runningSlot(u *updater) bool {
 	s := u.load()
-	for _, raw := range [][]byte{s.Current, s.Previous} {
+	for _, raw := range s.candidates() {
 		m, e := verify(raw, u.key, time.Time{})
 		if e == nil && m.Version == version && runningFrom(m.path(u.dir)) && m.usable(u.dir) {
 			return true
@@ -117,6 +117,17 @@ var firstLauncher = map[string]string{
 	"darwin-arm64":  "fe3b2f839af19fb47a12b54878a4960e7165e4e4fb344cffde1b8dcf63ac4c4c",
 }
 
+// 0.2.1 also owns its bootstrap path. Upgrade only the published,
+// architecture-specific bytes after a signed successor has actually started.
+var secondLauncher = map[string]string{
+	"linux-amd64":   "0a478e21d019e4f0c0c6f5484957d1e60dda87c105b94ab797522d56717df975",
+	"linux-arm64":   "e626bbf526a59dbe414ca48bf5e55d560f1f49e579d48f3864720cb67a77d0ae",
+	"windows-amd64": "3badd3079c58801e2ab9f971317b0e77c9c1c5b9e2dff4766e9474ccf5ebf93f",
+	"windows-arm64": "d7d89b3bd359b9645bcbc5957741c722f64307a366692b5ab56e077952267c1a",
+	"darwin-amd64":  "11691b70460b9b25898ac40e9585226605d32a51f44bbf7f0b1b1acdaded344e",
+	"darwin-arm64":  "09146a09c7fa728526c41720c1ac2781a00415d8cc6cb30f8a4772c76b97b232",
+}
+
 func needsLauncherRepair(u *updater) bool {
 	path, err := basePath()
 	if err != nil || runningFrom(path) {
@@ -127,7 +138,7 @@ func needsLauncherRepair(u *updater) bool {
 		return false
 	}
 	data, err := os.ReadFile(path)
-	return err == nil && sum(data) == firstLauncher[platform] && runningSlot(u)
+	return err == nil && (sum(data) == firstLauncher[platform] || sum(data) == secondLauncher[platform]) && runningSlot(u)
 }
 
 func repairLauncher(u *updater) error {
@@ -151,12 +162,12 @@ func repairLauncher(u *updater) error {
 	if good.Version != version || good.Assets[platform].Executable != sum(data) {
 		return rejected
 	}
-	if err = putOrUpgrade(path, data, 0700, firstLauncher[platform]); err != nil {
+	if err = putOrUpgrade(path, data, 0700, firstLauncher[platform], secondLauncher[platform]); err != nil {
 		return err
 	}
 	if runtime.GOOS == "darwin" {
 		return putOrUpgrade(filepath.Join(filepath.Dir(filepath.Dir(path)), "Info.plist"), []byte(infoPlist), 0600,
-			"8f11e03e465bdceccc5d0071f211389c7ca53dec422358ec2eca40c5a7ecaa9b")
+			"8f11e03e465bdceccc5d0071f211389c7ca53dec422358ec2eca40c5a7ecaa9b", "190e7cc6dbf0b0eb2bfa69ee394e65cf2dd242857dd2c8bb1d687900e6671dcc")
 	}
 	return nil
 }

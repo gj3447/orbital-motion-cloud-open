@@ -52,12 +52,20 @@ type remote struct {
 func newRemote(dir string) (*remote, error) {
 	r := &remote{base: origin, file: filepath.Join(dir, "guest.json"),
 		client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	info, err := os.Lstat(r.file)
+	if os.IsNotExist(err) {
+		return r, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
+		return r, errors.New("참여 파일의 종류 또는 크기를 확인해 주세요.")
+	}
 	data, err := os.ReadFile(r.file)
 	if os.IsNotExist(err) {
 		return r, nil
 	}
 	if err != nil || json.Unmarshal(data, &r.id) != nil || !r.id.valid() {
-		return nil, errors.New("저장된 참여 정보를 읽을 수 없습니다. guest.json을 확인하세요.")
+		r.id = identity{}
+		return r, errors.New("저장된 참여 정보를 읽을 수 없습니다. guest.json을 확인하세요.")
 	}
 	return r, nil
 }

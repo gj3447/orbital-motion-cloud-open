@@ -14,6 +14,8 @@ import (
 type slots struct {
 	Current, Previous, Healthy, Failed []byte
 	Sequence                           uint64
+	Spare, OtherFailed                 []byte
+	Integrity                          string
 }
 
 func readSlotFile(file string) (slots, error) {
@@ -22,7 +24,7 @@ func readSlotFile(file string) (slots, error) {
 	if err != nil {
 		return s, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > 100<<10 {
+	if !info.Mode().IsRegular() || info.Size() > 160<<10 {
 		return slots{}, rejected
 	}
 	raw, err := os.ReadFile(file)
@@ -52,87 +54,165 @@ func (u *updater) receipt(raw []byte) release {
 	return m
 }
 
+// Integrity is a local torn-write detector, not an authentication authority.
+// Every executable still needs an independently verified release signature.
+func (s slots) checksum() string {
+	s.Integrity = ""
+	b, _ := json.Marshal(s)
+	return sum(b)
+}
+
+func (s slots) candidates() [][]byte { return [][]byte{s.Current, s.Healthy, s.Previous, s.Spare} }
+
 func (u *updater) record(file string) (slots, uint64) {
 	s, err := readSlotFile(filepath.Join(u.dir, file))
-	if err != nil {
+	if err != nil || (s.Integrity != "" && s.Integrity != s.checksum()) {
 		return slots{}, 0
 	}
 	high := number(u.receipt(s.Current).Version)
-	if high == 0 {
+	if high == 0 || s.Sequence == ^uint64(0) {
 		return slots{}, 0
 	}
-	// A corrupt optional entry cannot authorize a binary or erase the floor.
-	for _, v := range []*[]byte{&s.Previous, &s.Healthy, &s.Failed} {
-		if n := number(u.receipt(*v).Version); n == 0 || n > high {
-			*v = nil
+	for _, raw := range [][]byte{s.Previous, s.Healthy, s.Spare, s.Failed, s.OtherFailed} {
+		if len(raw) == 0 {
+			continue
+		}
+		n := number(u.receipt(raw).Version)
+		if n == 0 || n > high {
+			return slots{}, 0
 		}
 	}
 	return s, high
 }
 
-func (u *updater) load() slots {
-	main, n := u.record("installed.json")
-	back, b := u.record("installed.backup.json")
-	switch decide("recover", n, main.Sequence, b, back.Sequence) {
-	case 1:
-		return main
-	case 2:
-		return back
+func (s slots) quality() uint64 {
+	n := flagValue(s.Integrity != "") * 8
+	for _, v := range [][]byte{s.Healthy, s.Previous, s.Failed, s.OtherFailed, s.Spare} {
+		n += flagValue(len(v) > 0)
 	}
-	return slots{}
+	return n
 }
+
+func (u *updater) selection() (slots, error) {
+	a, n := u.record("installed.json")
+	b, m := u.record("installed.backup.json")
+	switch decide("mirror", n, a.Sequence, a.quality(), m, b.Sequence, b.quality(), flagValue(a.checksum() == b.checksum())) {
+	case 1:
+		return a, nil
+	case 2:
+		return b, nil
+	case 3:
+		return slots{}, rejected
+	}
+	return slots{}, nil
+}
+
+func (u *updater) load() slots { s, _ := u.selection(); return s }
 
 func (u *updater) store(s slots) error {
 	s.Sequence++
+	s.Integrity = s.checksum()
 	data, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
-	// Both records contain signed envelopes, never unauthenticated paths.
-	if err := writePrivate(filepath.Join(u.dir, "installed.backup.json"), data); err != nil {
+	// Never start replacing one copy if the other is not even a regular file.
+	for _, name := range []string{"installed.backup.json", "installed.json"} {
+		st, e := os.Lstat(filepath.Join(u.dir, name))
+		if !os.IsNotExist(e) && (e != nil || !st.Mode().IsRegular()) {
+			return rejected
+		}
+	}
+	if err = writePrivate(filepath.Join(u.dir, "installed.backup.json"), data); err != nil {
 		return err
 	}
 	return writePrivate(filepath.Join(u.dir, "installed.json"), data)
 }
 
-// Reconstitute a missing or truncated record only from the selected signed copy.
 func (u *updater) reconcile() error {
-	s := u.load()
-	if len(s.Current) == 0 {
-		return nil
+	s, err := u.selection()
+	if err != nil || len(s.Current) == 0 {
+		return err
 	}
-	for _, file := range []string{"installed.json", "installed.backup.json"} {
-		data, err := readSlotFile(filepath.Join(u.dir, file))
-		if err != nil || data.Sequence != s.Sequence || !bytes.Equal(data.Current, s.Current) ||
-			!bytes.Equal(data.Healthy, s.Healthy) || !bytes.Equal(data.Previous, s.Previous) || !bytes.Equal(data.Failed, s.Failed) {
+	for _, name := range []string{"installed.json", "installed.backup.json"} {
+		saved, n := u.record(name)
+		if n == 0 || saved.Integrity == "" || s.checksum() != saved.checksum() {
 			return u.store(s)
 		}
 	}
 	return nil
 }
 
+func (u *updater) removeObsolete(before, after slots) {
+	keep := map[string]bool{}
+	for _, raw := range after.candidates() {
+		if m := u.receipt(raw); m.Version != "" {
+			keep[m.path(u.dir)] = true
+		}
+	}
+	for _, raw := range before.candidates() {
+		m := u.receipt(raw)
+		if m.Version == "" || m.Version == version {
+			continue
+		}
+		path := m.path(u.dir)
+		if !keep[path] && !runningFrom(path) && m.usable(u.dir) {
+			_ = os.Remove(path)
+		}
+	}
+}
+
 func (u *updater) remember(raw []byte, success bool) error {
-	s := u.load()
-	switch decide("event", flagValue(bytes.Equal(s.Current, raw)), flagValue(bytes.Equal(s.Previous, raw)), flagValue(success), flagValue(bytes.Equal(s.Healthy, raw))) {
-	case 1, 3:
+	s, err := u.selection()
+	if err != nil {
+		return err
+	}
+	before := s
+	var which uint64
+	for i, v := range s.candidates() {
+		if len(raw) > 0 && bytes.Equal(v, raw) {
+			which = uint64(i + 1)
+			break
+		}
+	}
+	switch decide("outcome", which, flagValue(success), flagValue(bytes.Equal(s.Healthy, raw))) {
+	case 1:
 		s.Healthy = raw
+		if which == 1 {
+			s.Spare = nil
+		}
 	case 2:
 		s.Failed = raw
 		if bytes.Equal(s.Healthy, raw) {
 			s.Healthy = nil
 		}
+	case 3:
+		s.OtherFailed = raw
+		if bytes.Equal(s.Previous, raw) {
+			s.Previous = s.Spare
+			s.Spare = nil
+		}
+		if bytes.Equal(s.Spare, raw) {
+			s.Spare = nil
+		}
+		if bytes.Equal(s.Healthy, raw) {
+			s.Healthy = s.Previous
+		}
 	default:
 		return nil
 	}
-	return u.store(s)
+	if err := u.store(s); err != nil {
+		return err
+	}
+	u.removeObsolete(before, s)
+	return nil
 }
 
 func (u *updater) confirmRunning() error {
 	if err := u.reconcile(); err != nil {
 		return err
 	}
-	s := u.load()
-	for _, raw := range [][]byte{s.Current, s.Previous} {
+	for _, raw := range u.load().candidates() {
 		m := u.receipt(raw)
 		if m.Version == version && runningFrom(m.path(u.dir)) && m.usable(u.dir) {
 			return u.remember(raw, true)
@@ -142,31 +222,28 @@ func (u *updater) confirmRunning() error {
 }
 
 func (u *updater) saveCandidate(s slots, raw []byte, m release) error {
-	old := u.receipt(s.Current)
-	healthy, prev := u.receipt(s.Healthy), u.receipt(s.Previous)
-	if !healthy.usable(u.dir) {
-		healthy = release{}
+	// Preserve the last distinct rollback candidate until the new launch
+	// settles. A late failure of B after staging C must still have A.
+	next := slots{Current: raw, Sequence: s.Sequence}
+	for _, x := range [][]byte{s.Healthy, s.Previous, s.Spare} {
+		if len(x) == 0 || bytes.Equal(x, s.OtherFailed) || bytes.Equal(x, next.Previous) {
+			continue
+		}
+		prior := u.receipt(x)
+		if decide("retain", number(prior.Version), 0, number(u.receipt(s.Failed).Version), number(m.Version)) != 1 || !prior.usable(u.dir) {
+			continue
+		}
+		if len(next.Previous) == 0 {
+			next.Previous = x
+			next.Healthy = x
+		} else {
+			next.Spare = x
+			break
+		}
 	}
-	if !prev.usable(u.dir) {
-		prev = release{}
-	}
-	var retained []byte
-	switch decide("retain", number(healthy.Version), number(prev.Version), number(u.receipt(s.Failed).Version), number(m.Version)) {
-	case 1:
-		retained = s.Healthy
-	case 2:
-		retained = s.Previous
-	}
-	next := slots{Current: raw, Previous: retained, Healthy: retained, Sequence: s.Sequence}
 	if err := u.store(next); err != nil {
 		return rejected
 	}
-	// Don't discard the active executable or a fallback selected by the policy.
-	for _, stale := range []release{old, prev} {
-		if stale.Version != "" && stale.Version != version && stale.path(u.dir) != m.path(u.dir) &&
-			stale.path(u.dir) != u.receipt(retained).path(u.dir) && !runningFrom(stale.path(u.dir)) {
-			os.Remove(stale.path(u.dir))
-		}
-	}
+	u.removeObsolete(s, next)
 	return nil
 }

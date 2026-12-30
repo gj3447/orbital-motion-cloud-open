@@ -29,13 +29,6 @@ pub fn automatic(enabled: u64, installed: u64, checking: u64) -> u64 {
     0
 }
 
-// The activation list consists only of signed candidates above the launcher.
-// Failure of the pending candidate must not evict a working predecessor.
-pub fn launch(base: u64, candidate: u64, failed: u64, intact: u64) -> u64 {
-    if candidate <= base || candidate == failed || intact == 0 { return 0; }
-    1
-}
-
 // 1 confirmed, 2 previous, 0 built-in. Staging alone never promotes a release.
 pub fn retain(confirmed: u64, previous: u64, failed: u64, incoming: u64) -> u64 {
     if confirmed > 0 && confirmed != failed && confirmed < incoming { return 1; }
@@ -52,15 +45,47 @@ pub fn recover(primary: u64, primary_seq: u64, backup: u64, backup_seq: u64) -> 
     1
 }
 
-// 0 no change, 1 confirm the running candidate, 2 mark its failed startup,
-// 3 confirm the predecessor. A detached process cannot change a newer release.
-pub fn event(is_current: u64, is_previous: u64, started: u64, already_healthy: u64) -> u64 {
-    if started == 0 {
-        if is_current == 1 { return 2; }
-        return 0;
-    }
-    if already_healthy == 1 { return 0; }
-    if is_current == 1 { return 1; }
-    if is_previous == 1 { return 3; }
+// A valid signed candidate is not enough to choose a file. Choose the next
+// distinct runnable release in order and fence both failed starts. Return zero
+// for the built-in UI. The host supplies verified version ranks, never paths.
+pub fn launcher(base: u64, current: u64, healthy: u64, previous: u64, spare: u64, failed: u64, other: u64, tried: u64) -> u64 {
+    if current > base && current != failed && current != other && tried & 1 == 0 { return 1; }
+    if healthy > base && healthy != current && healthy != failed && healthy != other && tried & 2 == 0 { return 2; }
+    if previous > base && previous != current && previous != healthy && previous != failed && previous != other && tried & 4 == 0 { return 3; }
+    if spare > base && spare != current && spare != healthy && spare != previous && spare != failed && spare != other && tried & 8 == 0 { return 4; }
     0
+}
+
+// Boot is provisional until the local client has answered and the process
+// has survived the startup interval, or the user requested a clean exit.
+// 0 wait, 1 promote, 2 open repair UI. No background work in repair mode.
+pub fn startup(records: u64, session: u64, client: u64, elapsed_ms: u64, clean: u64) -> u64 {
+    if records != 1 || session != 1 { return 2; }
+    if client != 1 { return 0; }
+    if clean == 1 || elapsed_ms >= 10000 { return 1; }
+    0
+}
+
+// When migrating legacy records, prefer the more complete copy on equal
+// generation. A same-generation conflict with no clear winner needs review.
+pub fn mirror(a: u64, seq_a: u64, score_a: u64, b: u64, seq_b: u64, score_b: u64, equal: u64) -> u64 {
+    if a == 0 && b == 0 { return 0; }
+    if a == b && seq_a == seq_b && equal == 0 {
+        if score_a > score_b { return 1; }
+        if score_b > score_a { return 2; }
+        return 3;
+    }
+    recover(a, seq_a, b, seq_b)
+}
+
+// Failures may arrive after a successor has already been staged. Binding
+// the event to a retained receipt prevents a later event retiring a new job.
+pub fn outcome(which: u64, success: u64, healthy: u64) -> u64 {
+    if which == 0 || which > 4 { return 0; }
+    if success == 0 {
+        if which == 1 { return 2; }
+        return 3;
+    }
+    if healthy == 1 { return 0; }
+    1
 }

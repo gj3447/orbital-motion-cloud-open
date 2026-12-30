@@ -62,7 +62,7 @@ func makeApp(r *remote, u *updater, fellBack bool) *app {
 func (a *app) installOnly(automatic bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.done != nil || a.state.Installed || !selfCheck() {
+	if a.restricted() || a.done != nil || a.state.Installed || !selfCheck() {
 		return false
 	}
 	if err := a.install(); err != nil {
@@ -99,7 +99,7 @@ func (a *app) autoCheckLocked() {
 }
 
 func (a *app) checkLocked() bool {
-	if !a.state.Installed || a.state.Checking || a.updater == nil {
+	if a.restricted() || !a.state.Installed || a.state.Checking || a.updater == nil {
 		return false
 	}
 	p, err := settings(a.updater.dir)

@@ -34,7 +34,7 @@ const publicHex = "9d5934c1b869a2188a25bd595c87331bf86a96f9cab64321175119060d351
 const platform = runtime.GOOS + "-" + runtime.GOARCH
 const maxBinary = 32 << 20
 
-var version = "0.2.1"
+var version = "0.2.2"
 var versionPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$`)
 var rejected = errors.New("업데이트 검증에 실패했습니다. 기존 버전을 유지합니다.")
 var offline = errors.New("업데이트 서버에 연결할 수 없습니다. 기존 버전을 유지합니다.")
@@ -381,28 +381,33 @@ func (u *updater) dispatchWith(run func(string) bool, confirmOnReturn bool) (sta
 		_, err := os.Lstat(filepath.Join(u.dir, "installed.json"))
 		return false, !os.IsNotExist(err)
 	}
-	blocked := number(u.receipt(s.Failed).Version)
-	for _, raw := range [][]byte{s.Current, s.Previous} {
-		if len(raw) == 0 {
-			continue
+	raw := s.candidates()
+	var ranks [4]uint64
+	for i, v := range raw {
+		ranks[i] = number(u.receipt(v).Version)
+	}
+	var tried uint64
+	for {
+		pick := decide("launcher", number(version), ranks[0], ranks[1], ranks[2], ranks[3],
+			number(u.receipt(s.Failed).Version), number(u.receipt(s.OtherFailed).Version), tried)
+		if pick == 0 || pick > 4 {
+			return false, failed || ranks[0] > number(version)
 		}
-		m := u.receipt(raw)
-		if number(m.Version) <= number(version) {
-			continue
-		}
-		if decide("launch", number(version), number(m.Version), blocked, flagValue(m.usable(u.dir))) == 1 &&
-			u.ready(context.Background(), m, m.path(u.dir)) {
+		i := pick - 1
+		failed = failed || i != 0
+		tried |= 1 << i
+		m := u.receipt(raw[i])
+		if u.ready(context.Background(), m, m.path(u.dir)) {
 			if run(m.path(u.dir)) {
 				if confirmOnReturn {
-					_ = u.remember(raw, true)
+					_ = u.remember(raw[i], true)
 				}
 				return true, failed
 			}
-			// A missing execute bit is repairable. Only a failed real launch
-			// quarantines this version, not a failed preflight.
-			_ = u.remember(raw, false)
+			if err := u.remember(raw[i], false); err != nil {
+				return false, true
+			}
 		}
 		failed = true
 	}
-	return false, failed
 }

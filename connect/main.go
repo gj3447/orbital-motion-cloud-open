@@ -27,18 +27,21 @@ import (
 var page []byte
 
 type view struct {
-	Recovery                string
-	Version, Update         string
-	Automatic, Checking     bool
-	Platform                string
-	Cores                   int
-	Phase, Message, Session string
-	Accepted, VerifiedBytes int
-	Installed               bool
-	Until                   int64
+	RecordIssue, SessionIssue, Starting bool
+	Recovery                            string
+	Version, Update                     string
+	Automatic, Checking                 bool
+	Platform                            string
+	Cores                               int
+	Phase, Message, Session             string
+	Accepted, VerifiedBytes             int
+	Installed                           bool
+	Until                               int64
 }
 
 type app struct {
+	clientReady   bool
+	started       time.Time
 	quit          bool
 	updater       *updater
 	updateCancel  context.CancelFunc
@@ -56,7 +59,7 @@ func (a *app) snapshot() view { a.mu.Lock(); defer a.mu.Unlock(); return a.state
 func (a *app) start(minutes int, consent string, automatic ...bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.quit || a.done != nil || consent != policy || (minutes != 5 && minutes != 15 && minutes != 60) {
+	if a.quit || a.done != nil || a.restricted() || consent != policy || (minutes != 5 && minutes != 15 && minutes != 60) {
 		return false
 	}
 	if len(automatic) > 0 && !a.state.Installed {
@@ -184,7 +187,7 @@ func (a *app) run(ctx context.Context) {
 func (a *app) forget() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.done != nil || !a.server.id.valid() {
+	if a.done != nil || a.restricted() || !a.server.id.valid() {
 		return false
 	}
 	a.done = make(chan struct{})
@@ -248,13 +251,22 @@ func (a *app) handler(host, key string) http.HandlerFunc {
 		ok := true
 		switch cmd.Action {
 		case "status":
+			if cmd.Visible {
+				a.mu.Lock()
+				a.clientReady = true
+				a.mu.Unlock()
+			}
+		case "repair":
+			ok = cmd.Visible && a.retryLocal(false)
+		case "isolate":
+			ok = cmd.Visible && cmd.Consent == "isolate-unreadable-guest" && a.retryLocal(true)
 		case "join":
 			ok = cmd.Visible && a.start(cmd.Minutes, cmd.Consent, cmd.Automatic)
 		case "install":
 			ok = cmd.Visible && a.installOnly(cmd.Automatic)
 		case "automatic":
 			a.mu.Lock()
-			ok = cmd.Visible && a.state.Installed && a.configureLocked(cmd.Automatic)
+			ok = cmd.Visible && !a.restricted() && a.state.Installed && a.configureLocked(cmd.Automatic)
 			a.mu.Unlock()
 		case "check":
 			a.mu.Lock()
@@ -352,11 +364,13 @@ func launch() error {
 		return errors.New("이미 실행 중이거나 폴더가 잠겨 있습니다. 기존 화면을 확인하세요.")
 	}
 	defer file.Close()
-	server, err := newRemote(dir)
-	if err != nil {
-		return err
-	}
+	server, guestErr := newRemote(dir)
 	a := makeApp(server, u, fellBack)
+	a.started = time.Now()
+	a.state.Starting = runningSlot(u)
+	a.state.SessionIssue = guestErr != nil
+	a.state.RecordIssue = u.reconcile() != nil
+	a.localMessage()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -377,27 +391,22 @@ func launch() error {
 		local.Close()
 		return err
 	}
-	// The local HTTP server and window are ready. Only now may the release
-	// become the fallback used by the next update.
-	if err := u.confirmRunning(); err != nil {
-		local.Close()
-		return err
-	}
+	// The child may only be promoted after an authenticated local UI contact.
 	a.mu.Lock()
-	if needsLauncherRepair(u) {
-		if runtime.GOOS == "windows" {
-			defer func() {
+	if !a.restricted() {
+		a.autoCheckLocked()
+	}
+	a.mu.Unlock()
+	if runtime.GOOS == "windows" {
+		defer func() {
+			if needsLauncherRepair(u) && !a.state.Starting && !a.state.RecordIssue {
 				exe, err := os.Executable()
 				if err == nil {
 					_ = exec.Command(exe, "--finish-launcher-repair").Start()
 				}
-			}()
-		} else if err := repairLauncher(u); err != nil {
-			a.state.Recovery = "기존 실행기를 갱신하지 못했습니다. 앱 종료 후 새 설치 파일을 열어 주세요."
-		}
+			}
+		}()
 	}
-	a.autoCheckLocked()
-	a.mu.Unlock()
 	if *noBrowser || openBrowser(address) != nil {
 		fmt.Println(address)
 	}
@@ -413,6 +422,7 @@ loop:
 		case <-exit.Done():
 			break loop
 		case now := <-tick.C:
+			a.settleLaunch(now)
 			if a.watchdog(now) {
 				break loop
 			}
