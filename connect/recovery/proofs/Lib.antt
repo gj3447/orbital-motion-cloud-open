@@ -1,0 +1,28 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleGenerated.Prelude use ThisTarget, bit_and, ltb, eqb, not, false, ◌&&◌, ◌≡◌
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.connect_policy.crate.needs use launcher-returns-goal
+
+-- For the built-in fallback, discharge each skipped slot separately.
+pub launcher-returns {𝓁} : launcher-returns-goal {𝓁}
+launcher-returns known =
+    let a = known.args in
+    let skip1 : (ltb a.base a.current && not (eqb a.current a.failed) && not (eqb a.current a.other)
+        && eqb (bit_and a.tried 1) 0) ≡ false = grind_qf only (known.not-then-current-base.branch) in
+    let skip2 : (ltb a.base a.healthy && not (eqb a.healthy a.current) && not (eqb a.healthy a.failed)
+        && not (eqb a.healthy a.other) && eqb (bit_and a.tried 2) 0) ≡ false =
+        grind_qf only (known.not-then-healthy-base.branch) in
+    let skip3 : (ltb a.base a.previous && not (eqb a.previous a.current) && not (eqb a.previous a.healthy)
+        && not (eqb a.previous a.failed) && not (eqb a.previous a.other) && eqb (bit_and a.tried 4) 0) ≡ false =
+        grind_qf only (known.not-then-previous-base.branch) in
+    let skip4 : (ltb a.base a.spare && not (eqb a.spare a.current) && not (eqb a.spare a.healthy)
+        && not (eqb a.spare a.previous) && not (eqb a.spare a.failed) && not (eqb a.spare a.other)
+        && eqb (bit_and a.tried 8) 0) ≡ false = grind_qf only (known.not-then-spare-base.branch) in
+    grind_qf only (skip1, skip2, skip3, skip4)
+
+pub nonnegative : (n : ℕ) → 0 ≤ n
+nonnegative _ = omega
+
+pub ruleset default_tactic = (nonnegative)
