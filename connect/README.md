@@ -63,6 +63,13 @@ Rattle 런처가 새 버전과 마지막 정상본, 이전 사본의 실행 순�
 
 ## 소스에서 만들기
 
+개발판의 실행기와 갱신 화면은 [같은 Rattle 정책](recovery/policy.rt)을 호출한다.
+`mode`는 기동 중과 복구 중의 사용 제한을 정하고 `allow`는 설치·설정 변경·갱신 조회·복구 재시도를 구분한다.
+종료가 시작된 뒤에는 새 요청을 받지 않는다. `isolate`는 사용자가 동의한 경우에도 기록을 복구하고
+세션 파일을 다시 읽어 본 뒤에만 격리를 허용한다. `child`는 하위 실행기가 비정상 종료했을 때
+10초를 넘겼는지 판정한다. 이는 `startup`의 정상본 승격 조건과 별개다.
+기존 0.2.2의 서명 배포와 아래의 증명 기록은 그 판본에 한정된다.
+
 소스 빌드에는 Go 1.25 이상, Bash, Rust 도구와 `wasm32-unknown-unknown` 대상이 필요하다. 사용자는 배포 파일만 받으면 된다. [Rattle 원문](recovery/policy.rt)이 갱신 허용, 재시도, 복구본 선택과 기동 판정을 맡는다. [빌드](recovery/build.sh)는 같은 함수 본문에 호출 규약만 붙여 rustc로 WebAssembly를 만든다. 앱은 내장된 모듈만 [wazero](https://github.com/tetratelabs/wazero)로 실행한다. 파일·네트워크·서명 검증과 프로세스 실행은 Go가 담당한다.
 
 ```sh
@@ -104,7 +111,7 @@ Go 1.27.5로 빌드한 배포 파일 6개와 서명된 `channel.json`을 대조�
 python3 -IB recovery/proofs/check.py "$RATTLE_HOME/.."
 ```
 
-검사기는 임시 사본의 각 함수에 `#[total]`과 반환 조건을 붙인다. [AnTT 보조 증명](recovery/proofs/Lib.antt)은 기본 실행기로 돌아오는 경우를 네 후보별로 나눠 각 후보가 선택될 수 없음을 보인다. 검사 대상은 다음과 같다.
+검사기는 임시 사본에서 아래 대상 함수에 `#[total]`과 반환 조건을 붙인다. [AnTT 보조 증명](recovery/proofs/Lib.antt)은 기본 실행기로 돌아오는 경우를 네 후보별로 나눠 각 후보가 선택될 수 없음을 보인다. 개발판의 네 추가 함수는 `TestLauncherActionMatrix`와 `TestRattleParity`로 검사한다.
 
 | 함수 | 확인하는 판정 |
 |---|---|

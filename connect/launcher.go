@@ -8,17 +8,31 @@ import (
 	"time"
 )
 
-func (a *app) restricted() bool {
-	return a.state.Starting || a.state.RecordIssue || a.state.SessionIssue
+const (
+	installAction uint64 = iota + 1
+	settingsAction
+	checkAction
+	retryAction
+)
+
+func (a *app) mode() uint64 {
+	return decide("mode", flagValue(a.state.Starting), flagValue(a.state.RecordIssue), flagValue(a.state.SessionIssue))
+}
+
+func (a *app) restricted() bool { return a.mode() != 1 }
+
+func (a *app) allowed(action uint64) bool {
+	return decide("allow", action, a.mode(), flagValue(a.state.Installed), flagValue(a.state.Checking),
+		flagValue(a.updater != nil), flagValue(a.done != nil), flagValue(a.quit)) == 1
 }
 
 func (a *app) localMessage() {
-	switch {
-	case a.state.RecordIssue:
+	switch a.mode() {
+	case 2:
 		a.state.Recovery = "설치 기록을 저장할 수 없습니다. 상태 폴더의 쓰기 권한과 여유 공간을 확인한 뒤 다시 검사하세요."
-	case a.state.SessionIssue:
+	case 3:
 		a.state.Recovery = "방문자 세션을 읽을 수 없습니다. guest.json을 복원하거나 손상된 파일을 따로 보관하세요."
-	case a.state.Starting:
+	case 4:
 		a.state.Recovery = "새 실행기를 확인하고 있습니다. 최대 10초 뒤 참여할 수 있습니다."
 	}
 }
@@ -29,13 +43,13 @@ func (a *app) localMessage() {
 func (a *app) retryLocal(isolate bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.done != nil || a.state.Checking || a.quit || (!a.state.RecordIssue && !a.state.SessionIssue) {
+	if !a.allowed(retryAction) {
 		return false
 	}
 	u := a.updater
 	a.state.RecordIssue = u.reconcile() != nil
 	r, err := newRemote(u.dir)
-	if isolate && a.state.SessionIssue && err != nil && !a.state.RecordIssue {
+	if decide("isolate", flagValue(isolate), flagValue(a.state.SessionIssue), flagValue(err != nil), flagValue(a.state.RecordIssue)) == 1 {
 		file := r.file
 		info, e := os.Lstat(file)
 		if e == nil && info.Mode().IsRegular() && info.Size() <= 4096 {

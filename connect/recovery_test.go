@@ -32,6 +32,8 @@ func TestRattleParity(t *testing.T) {
 		{"offer", []int{4, 4, 4, 2, 4, 3, 3}}, {"cache", []int{2, 2}}, {"ready", []int{2, 2, 2, 2}},
 		{"automatic", []int{2, 2, 2}}, {"retain", []int{4, 4, 4, 4}},
 		{"recover", []int{4, 4, 4, 4}},
+		{"mode", []int{2, 2, 2}}, {"allow", []int{6, 6, 2, 2, 2, 2, 2}},
+		{"isolate", []int{2, 2, 2, 2}}, {"child", []int{2, 2}},
 	} {
 		var add func([]uint64)
 		add = func(args []uint64) {
@@ -50,6 +52,10 @@ func TestRattleParity(t *testing.T) {
 		}
 		add(nil)
 	}
+	for _, ns := range []uint64{9999999999, 10000000000, 10000000001} {
+		fmt.Fprintln(&input, "child", 0, ns)
+		fmt.Fprintln(&want, decide("child", 0, ns))
+	}
 	cmd := exec.Command(native)
 	cmd.Stdin = &input
 	got, err := cmd.Output()
@@ -57,6 +63,37 @@ func TestRattleParity(t *testing.T) {
 		t.Fatal("Rattle decisions differ", err)
 	}
 	t.Log("native and portable results matched", bytes.Count(got, []byte("\n")))
+}
+
+func TestLauncherActionMatrix(t *testing.T) {
+	for mask := 0; mask < 256; mask++ {
+		bit := func(i uint) bool { return mask&(1<<i) != 0 }
+		start, record, session, installed := bit(0), bit(1), bit(2), bit(3)
+		checking, updater, busy, quit := bit(4), bit(5), bit(6), bit(7)
+		open := !start && !record && !session
+		state := decide("mode", flagValue(start), flagValue(record), flagValue(session))
+		if (state == 1) != open || record && state != 2 || !record && session && state != 3 {
+			t.Fatalf("mode %d for flags %d", state, mask)
+		}
+		for action, want := range map[uint64]bool{
+			installAction:  open && !busy && !installed,
+			settingsAction: open && installed,
+			checkAction:    open && installed && !checking && updater,
+			retryAction:    !busy && !checking && updater && (record || session),
+		} {
+			got := decide("allow", action, state, flagValue(installed), flagValue(checking),
+				flagValue(updater), flagValue(busy), flagValue(quit))
+			if got != flagValue(want && !quit) {
+				t.Fatalf("action %d for flags %d got %d", action, mask, got)
+			}
+		}
+		if decide("isolate", flagValue(bit(0)), flagValue(bit(1)), flagValue(bit(2)), flagValue(bit(3))) != flagValue(bit(0) && bit(1) && bit(2) && !bit(3)) {
+			t.Fatal("unexpected guest isolation", mask)
+		}
+	}
+	if decide("child", 0, 10000000000) != 0 || decide("child", 0, 10000000001) != 1 || decide("child", 1, 0) != 1 {
+		t.Fatal("child probation boundary")
+	}
 }
 
 type fixtureFeed struct {

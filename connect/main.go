@@ -266,7 +266,7 @@ func (a *app) handler(host, key string) http.HandlerFunc {
 			ok = cmd.Visible && a.installOnly(cmd.Automatic)
 		case "automatic":
 			a.mu.Lock()
-			ok = cmd.Visible && !a.restricted() && a.state.Installed && a.configureLocked(cmd.Automatic)
+			ok = cmd.Visible && a.allowed(settingsAction) && a.configureLocked(cmd.Automatic)
 			a.mu.Unlock()
 		case "check":
 			a.mu.Lock()

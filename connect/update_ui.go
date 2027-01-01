@@ -10,6 +10,11 @@ import (
 )
 
 func selfCheck() bool {
+	// A stale embedded module must fail the probe before installation.
+	if decide("mode", 0, 0, 0) != 1 || decide("allow", checkAction, 1, 1, 0, 1, 0, 0) != 1 ||
+		decide("isolate", 1, 1, 1, 0) != 1 || decide("child", 1, 0) != 1 {
+		return false
+	}
 	return decide("ready", 1, 1, 1, 0) == 1 && decide("ready", 1, 1, 0, 0) == 0 && len(page) > 0 && rank(version) >= 0 && measure("abc\n입운구 ☁") == (audit{"aa1a493a06ae8f695115f1f25e13c17d662afecca23b5e8db252c7ec689b1da8", 17, 9, 2})
 }
 
@@ -31,7 +36,7 @@ func dispatchInstalled(u *updater, noBrowser bool) (bool, bool) {
 		start := time.Now()
 		err := c.Run()
 		// Do not reopen the UI on a later user-initiated kill or shutdown.
-		return err == nil || time.Since(start) > 10*time.Second
+		return decide("child", flagValue(err == nil), uint64(time.Since(start))) == 1
 	}, false)
 }
 
@@ -62,7 +67,7 @@ func makeApp(r *remote, u *updater, fellBack bool) *app {
 func (a *app) installOnly(automatic bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.restricted() || a.done != nil || a.state.Installed || !selfCheck() {
+	if !a.allowed(installAction) || !selfCheck() {
 		return false
 	}
 	if err := a.install(); err != nil {
@@ -99,7 +104,7 @@ func (a *app) autoCheckLocked() {
 }
 
 func (a *app) checkLocked() bool {
-	if a.restricted() || !a.state.Installed || a.state.Checking || a.updater == nil {
+	if !a.allowed(checkAction) {
 		return false
 	}
 	p, err := settings(a.updater.dir)
