@@ -168,38 +168,28 @@ func (u *updater) remember(raw []byte, success bool) error {
 		return err
 	}
 	before := s
-	var which uint64
+	var matches uint64
 	for i, v := range s.candidates() {
 		if len(raw) > 0 && bytes.Equal(v, raw) {
-			which = uint64(i + 1)
-			break
+			matches |= 1 << i
 		}
 	}
-	switch decide("outcome", which, flagValue(success), flagValue(bytes.Equal(s.Healthy, raw))) {
-	case 1:
-		s.Healthy = raw
-		if which == 1 {
-			s.Spare = nil
-		}
-	case 2:
-		s.Failed = raw
-		if bytes.Equal(s.Healthy, raw) {
-			s.Healthy = nil
-		}
-	case 3:
-		s.OtherFailed = raw
-		if bytes.Equal(s.Previous, raw) {
-			s.Previous = s.Spare
-			s.Spare = nil
-		}
-		if bytes.Equal(s.Spare, raw) {
-			s.Spare = nil
-		}
-		if bytes.Equal(s.Healthy, raw) {
-			s.Healthy = s.Previous
-		}
-	default:
+	plan := decide("transition", matches, flagValue(success))
+	if plan == 1 {
 		return nil
+	}
+	if plan == 0 || plan>>20 != 0 {
+		return rejected
+	}
+	// Apply all five indices to the same snapshot, even when roles overlap.
+	sources := [][]byte{nil, raw, s.Healthy, s.Previous, s.Spare, s.Failed, s.OtherFailed}
+	for _, dest := range []*[]byte{&s.Healthy, &s.Previous, &s.Spare, &s.Failed, &s.OtherFailed} {
+		index := plan & 15
+		if index >= uint64(len(sources)) {
+			return rejected
+		}
+		*dest = sources[index]
+		plan >>= 4
 	}
 	if err := u.store(s); err != nil {
 		return err
@@ -224,23 +214,23 @@ func (u *updater) confirmRunning() error {
 func (u *updater) saveCandidate(s slots, raw []byte, m release) error {
 	// Preserve the last distinct rollback candidate until the new launch
 	// settles. A late failure of B after staging C must still have A.
-	next := slots{Current: raw, Sequence: s.Sequence}
-	for _, x := range [][]byte{s.Healthy, s.Previous, s.Spare} {
-		if len(x) == 0 || bytes.Equal(x, s.OtherFailed) || bytes.Equal(x, next.Previous) {
-			continue
-		}
+	candidates := [][]byte{nil, s.Healthy, s.Previous, s.Spare}
+	var ranks [4]uint64
+	for i, x := range candidates[1:] {
 		prior := u.receipt(x)
-		if decide("retain", number(prior.Version), 0, number(u.receipt(s.Failed).Version), number(m.Version)) != 1 || !prior.usable(u.dir) {
-			continue
-		}
-		if len(next.Previous) == 0 {
-			next.Previous = x
-			next.Healthy = x
-		} else {
-			next.Spare = x
-			break
+		if prior.Version != "" && prior.usable(u.dir) {
+			ranks[i+1] = number(prior.Version)
 		}
 	}
+	plan := decide("rollback", number(m.Version), number(u.receipt(s.Failed).Version),
+		number(u.receipt(s.OtherFailed).Version), ranks[1], ranks[2], ranks[3])
+	first, second := plan&15, (plan>>4)&15
+	if plan>>8 != 1 || first > 3 || second > 3 || (first != 0 && ranks[first] == 0) ||
+		(second != 0 && (ranks[second] == 0 || first == 0 || ranks[first] == ranks[second])) {
+		return rejected
+	}
+	next := slots{Current: raw, Sequence: s.Sequence, Healthy: candidates[first],
+		Previous: candidates[first], Spare: candidates[second]}
 	if err := u.store(next); err != nil {
 		return rejected
 	}

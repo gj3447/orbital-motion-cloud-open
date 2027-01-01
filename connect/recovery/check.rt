@@ -23,6 +23,16 @@ fn main() {
             "startup" => policy::startup(a[0],a[1],a[2],a[3],a[4]),
             "mirror" => policy::mirror(a[0],a[1],a[2],a[3],a[4],a[5],a[6]),
             "outcome" => policy::outcome(a[0],a[1],a[2]),
+            "rollback" => policy::rollback(a[0],a[1],a[2],a[3],a[4],a[5]),
+            "transition" => policy::transition(a[0],a[1]),
+            "session" => policy::session(a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7]),
+            "watchdog" => policy::watchdog(a[0],a[1],a[2],a[3],a[4]),
+            "limits" => policy::limits(a[0],a[1],a[2],a[3],a[4],a[5]),
+            "lease" => policy::lease(a[0],a[1],a[2],a[3],a[4]),
+            "assigned" => policy::assigned(a[0],a[1],a[2],a[3]),
+            "submit" => policy::submit(a[0],a[1],a[2],a[3]),
+            "ack" => policy::ack(a[0],a[1],a[2],a[3],a[4],a[5],a[6]),
+            "publication" => policy::publication(a[0],a[1],a[2],a[3],a[4],a[5]),
             _ => panic!("unknown recovery function")
         };
         println!("{}",value);

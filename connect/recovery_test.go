@@ -34,6 +34,10 @@ func TestRattleParity(t *testing.T) {
 		{"recover", []int{4, 4, 4, 4}},
 		{"mode", []int{2, 2, 2}}, {"allow", []int{6, 6, 2, 2, 2, 2, 2}},
 		{"isolate", []int{2, 2, 2, 2}}, {"child", []int{2, 2}},
+		{"transition", []int{16, 2}}, {"rollback", []int{5, 4, 4, 4, 4, 4}},
+		{"session", []int{4, 5, 2, 2, 2, 2, 6, 2}}, {"watchdog", []int{2, 2, 2, 2, 2}},
+		{"lease", []int{4, 2, 2, 3, 3}}, {"assigned", []int{3, 3, 3, 3}},
+		{"submit", []int{2, 3, 3, 2}}, {"ack", []int{3, 3, 3, 3, 3, 3, 3}},
 	} {
 		var add func([]uint64)
 		add = func(args []uint64) {
@@ -57,6 +61,26 @@ func TestRattleParity(t *testing.T) {
 		fmt.Fprintln(&want, decide("child", 0, ns))
 	}
 	cmd := exec.Command(native)
+	for _, tc := range []struct {
+		name string
+		args []uint64
+	}{
+		{"limits", []uint64{1, 65536, 5000, 10000, 45000, 1}},
+		{"publication", []uint64{100, 1, 15552001, 33554432, 1, 1}},
+		{"publication", []uint64{100, 1, 15552002, 33554432, 1, 1}},
+		{"limits", []uint64{1, 65536, 5000, 10000, 45000, 0}},
+		{"watchdog", []uint64{0, 0, 0, 6000000001, 120000000001}},
+		{"submit", []uint64{5000000000, 1, 2, 0}},
+		{"lease", []uint64{3, 1, 0, 10, 46011}},
+		{"session", []uint64{1, 1, 0, 0, 0, 1, 60, 0}},
+	} {
+		input.WriteString(tc.name)
+		for _, v := range tc.args {
+			fmt.Fprint(&input, " ", v)
+		}
+		input.WriteByte('\n')
+		fmt.Fprintln(&want, decide(tc.name, tc.args...))
+	}
 	cmd.Stdin = &input
 	got, err := cmd.Output()
 	if err != nil || !bytes.Equal(got, want.Bytes()) {
@@ -280,5 +304,87 @@ func TestDamagedPreferenceNeedsExplicitChoice(t *testing.T) {
 	}
 	if p, err := settings(dir); err != nil || !p.Automatic {
 		t.Fatal(p, err)
+	}
+}
+
+func TestRollbackVersionsAndLateEvents(t *testing.T) {
+	// Neither repeated receipts nor two signatures for the same version
+	// may fill both backup positions.
+	for incoming := 1; incoming <= 4; incoming++ {
+		for bits := 0; bits < 1024; bits++ {
+			var row [5]uint64
+			for i := range row {
+				row[i] = uint64(bits >> (2 * i) & 3)
+			}
+			want := uint64(256)
+			seen := map[uint64]bool{0: true, row[0]: true, row[1]: true}
+			shift := 0
+			for i, v := range row[2:] {
+				if v >= uint64(incoming) || seen[v] {
+					continue
+				}
+				want |= uint64(i+1) << shift
+				shift += 4
+				seen[v] = true
+				if shift == 8 {
+					break
+				}
+			}
+			got := decide("rollback", uint64(incoming), row[0], row[1], row[2], row[3], row[4])
+			if got != want {
+				t.Fatalf("rollback %d %v: %x != %x", incoming, row, got, want)
+			}
+		}
+	}
+	for _, tt := range []struct{ mask, success, want uint64 }{
+		{0, 0, 1}, {0, 1, 1}, {1, 1, 0x65031}, {1, 0, 0x61432}, {3, 0, 0x61430},
+		{2, 1, 1}, {6, 0, 0x15044}, {8, 0, 0x15032}, {14, 0, 0x15000},
+		{4, 1, 0x65431}, {16, 0, 0},
+	} {
+		if got := decide("transition", tt.mask, tt.success); got != tt.want {
+			t.Fatalf("transition %v: %x", tt, got)
+		}
+	}
+}
+
+func TestParticipationBoundaries(t *testing.T) {
+	for _, duration := range []uint64{0, 4, 5, 6, 14, 15, 16, 59, 60, 61} {
+		for mask := 0; mask < 16; mask++ {
+			ready := mask&1 == 0
+			busy := mask&2 != 0
+			closing := mask&4 != 0
+			consent := mask&8 != 0
+			want := ready && !busy && !closing && consent && (duration == 5 || duration == 15 || duration == 60)
+			got := decide("session", 1, flagValue(ready), flagValue(busy), flagValue(closing), 0, flagValue(consent), duration, 0)
+			if got != flagValue(want) {
+				t.Fatal("unexpected join", mask, duration)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		want uint64
+		args []uint64
+	}{
+		{"watchdog", 1, []uint64{0, 0, 0, 6000000000, 120000000000}},
+		{"publication", 1, []uint64{100, 1, 15552001, 33554432, 1, 1}},
+		{"publication", 0, []uint64{100, 1, 15552002, 33554432, 1, 1}},
+		{"publication", 0, []uint64{100, 1, 2, 1, 1, 2}},
+		{"publication", 1, []uint64{100, 1, 2, 1, 0, 2}},
+		{"publication", 0, []uint64{100, ^uint64(0) - 1, ^uint64(0), 1, 0, 2}},
+		{"watchdog", 7, []uint64{0, 0, 0, 6000000001, 120000000001}},
+		{"watchdog", 3, []uint64{1, 0, 1, 6000000001, 120000000001}},
+		{"watchdog", 1, []uint64{0, 1, 1, 0, 0}},
+		{"lease", 1, []uint64{3, 1, 0, 100, 46100}}, {"lease", 0, []uint64{3, 1, 0, 100, 46101}},
+		{"lease", 0, []uint64{3, 1, 0, 100, 100}}, {"lease", 0, []uint64{1, 1, 1, 100, 100}},
+		{"assigned", 1, []uint64{65536, 1, 2, 2}}, {"assigned", 0, []uint64{65537, 1, 2, 2}},
+		{"assigned", 0, []uint64{1, 1, 3, 2}}, {"submit", 0, []uint64{5000000000, 1, 2, 0}},
+		{"submit", 1, []uint64{4999999999, 1, 2, 0}}, {"submit", 0, []uint64{1, 1, 2, 1}},
+		{"ack", 0, []uint64{1, 1, 0, 1, 3, 2, 1}}, {"ack", 0, []uint64{1, 1, 2, 2, 1, 2, 1}},
+		{"ack", 1, []uint64{1, 1, 0, 1, 1, 2, 1}}, {"ack", 0, []uint64{2, 1, 0, 1, 1, 2, 1}},
+	} {
+		if got := decide(tc.name, tc.args...); got != tc.want {
+			t.Fatal(tc, got)
+		}
 	}
 }

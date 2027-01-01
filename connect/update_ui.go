@@ -15,6 +15,15 @@ func selfCheck() bool {
 		decide("isolate", 1, 1, 1, 0) != 1 || decide("child", 1, 0) != 1 {
 		return false
 	}
+	if decide("publication", 100, 1, 2, 1, 1, 1) != 1 ||
+		decide("transition", 0, 1) != 1 || decide("rollback", 3, 0, 0, 2, 2, 1) != 0x131 ||
+		decide("session", 1, 1, 0, 0, 0, 1, 5, 0) != 1 ||
+		decide("watchdog", 1, 0, 0, 6000000001, 0) != 3 ||
+		decide("limits", 1, 65536, 5000, 10000, 45000, 1) != 1 ||
+		decide("lease", 3, 1, 0, 1, 2) != 1 || decide("assigned", 1, 1, 2, 2) != 1 ||
+		decide("submit", 1, 1, 2, 0) != 1 || decide("ack", 2, 2, 0, 1, 0, 1, 1) != 1 {
+		return false
+	}
 	return decide("ready", 1, 1, 1, 0) == 1 && decide("ready", 1, 1, 0, 0) == 0 && len(page) > 0 && rank(version) >= 0 && measure("abc\n입운구 ☁") == (audit{"aa1a493a06ae8f695115f1f25e13c17d662afecca23b5e8db252c7ec689b1da8", 17, 9, 2})
 }
 

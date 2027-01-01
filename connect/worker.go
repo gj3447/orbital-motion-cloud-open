@@ -161,18 +161,19 @@ func (r *remote) call(ctx context.Context, action string, body any) (reply, erro
 		return v, err
 	}
 	l := v.Limits
-	if v.Schema != "omc-browser-participation/1" || v.Policy != policy || l.Workers != 1 ||
-		l.InputBytes != 65536 || l.TaskTimeoutMs != 5000 || l.MinimumIntervalMs != 10000 ||
-		l.LeaseMs != int(lease.Milliseconds()) || l.GPU == nil || *l.GPU || v.Accepted < 0 || v.VerifiedBytes < 0 ||
+	if v.Schema != "omc-browser-participation/1" || v.Policy != policy ||
+		decide("limits", uint64(l.Workers), uint64(l.InputBytes), uint64(l.TaskTimeoutMs),
+			uint64(l.MinimumIntervalMs), uint64(l.LeaseMs), flagValue(l.GPU != nil && !*l.GPU)) != 1 ||
+		v.Accepted < 0 || v.VerifiedBytes < 0 ||
 		!word.MatchString(v.CorpusRevision) {
 		return v, incompatible
 	}
 	now := time.Now().UnixMilli()
-	if action == "stop" {
-		if v.Active || v.State != "STOPPED" {
+	op := map[string]uint64{"stop": 1, "status": 2, "join": 3, "next": 3, "result": 3}[action]
+	if decide("lease", op, flagValue(v.Active), flagValue(v.State == "STOPPED"), uint64(now), uint64(v.ExpiresAt)) != 1 {
+		if op != 3 {
 			return v, incompatible
 		}
-	} else if action != "status" && (!v.Active || v.ExpiresAt <= now || v.ExpiresAt > now+lease.Milliseconds()+1000) {
 		return v, errors.New("참여 시간이 유효하지 않습니다. 컴퓨터 시계와 서버 연결을 확인하세요.")
 	}
 	return v, nil
@@ -234,13 +235,13 @@ func (r *remote) next(ctx context.Context) (reply, error) {
 	}
 	start := time.Now()
 	if v.State != "WORK_ASSIGNED" || t.Template != "public-corpus-audit/v1" || !jobID.MatchString(t.JobID) ||
-		!word.MatchString(t.InputKey) || v.CorpusRevision != t.CorpusRevision || t.ExpiresAt <= start.UnixMilli() ||
-		t.ExpiresAt > v.ExpiresAt || len(t.Text) == 0 || len(t.Text) > 65536 {
+		!word.MatchString(t.InputKey) || v.CorpusRevision != t.CorpusRevision ||
+		decide("assigned", uint64(len(t.Text)), uint64(start.UnixMilli()), uint64(t.ExpiresAt), uint64(v.ExpiresAt)) != 1 {
 		return v, incompatible
 	}
 	result := measure(t.Text)
 	elapsed := time.Since(start)
-	if elapsed >= 5*time.Second || time.Now().UnixMilli() >= t.ExpiresAt || ctx.Err() != nil {
+	if decide("submit", uint64(elapsed), uint64(time.Now().UnixMilli()), uint64(t.ExpiresAt), flagValue(ctx.Err() != nil)) != 1 {
 		return v, disconnected
 	}
 	// Never allocate a replacement on an uncertain submission.
@@ -248,8 +249,9 @@ func (r *remote) next(ctx context.Context) (reply, error) {
 	if err != nil {
 		return ack, err
 	}
-	if ack.ResultAuthority != "OWNER_VERIFIED" || ack.State != "AVAILABLE" || ack.VerifiedAt <= 0 || ack.VerifiedAt > t.ExpiresAt || ack.CorpusRevision != v.CorpusRevision ||
-		ack.Accepted != v.Accepted+1 || ack.VerifiedBytes != v.VerifiedBytes+result.Bytes {
+	if ack.ResultAuthority != "OWNER_VERIFIED" || ack.State != "AVAILABLE" || ack.CorpusRevision != v.CorpusRevision ||
+		decide("ack", uint64(ack.VerifiedAt), uint64(t.ExpiresAt), uint64(v.Accepted), uint64(ack.Accepted),
+			uint64(v.VerifiedBytes), uint64(ack.VerifiedBytes), uint64(result.Bytes)) != 1 {
 		return ack, incompatible
 	}
 	return ack, nil

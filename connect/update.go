@@ -74,16 +74,13 @@ func verify(raw []byte, key ed25519.PublicKey, now time.Time) (release, error) {
 	var m release
 	if len(raw) > 16384 || len(key) != ed25519.PublicKeySize || json.Unmarshal(raw, &e) != nil ||
 		!ed25519.Verify(key, e.Signed, e.Signature) || json.Unmarshal(e.Signed, &m) != nil ||
-		m.Schema != "omc-connect/1" || m.Policy != policy || m.Scope != scope || rank(m.Version) < 0 ||
-		m.Rollout < 0 || m.Rollout > 100 || m.Issued <= 0 || m.Expires <= m.Issued || m.Expires-m.Issued > 180*86400 {
-		return release{}, rejected
-	}
-	// Expiry gates new installs, not continued offline use of an installed version.
-	if !now.IsZero() && (m.Issued > now.Unix()+300 || m.Expires <= now.Unix()) {
+		m.Schema != "omc-connect/1" || m.Policy != policy || m.Scope != scope || rank(m.Version) < 0 {
 		return release{}, rejected
 	}
 	a := m.Assets[platform]
-	if a.Bytes < 1 || a.Bytes > maxBinary || !word.MatchString(a.SHA256) || !word.MatchString(a.Executable) {
+	if !word.MatchString(a.SHA256) || !word.MatchString(a.Executable) ||
+		decide("publication", uint64(m.Rollout), uint64(m.Issued), uint64(m.Expires), uint64(a.Bytes),
+			flagValue(!now.IsZero()), uint64(now.Unix())) != 1 {
 		return release{}, rejected
 	}
 	return m, nil

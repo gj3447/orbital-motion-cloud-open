@@ -59,7 +59,8 @@ func (a *app) snapshot() view { a.mu.Lock(); defer a.mu.Unlock(); return a.state
 func (a *app) start(minutes int, consent string, automatic ...bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.quit || a.done != nil || a.restricted() || consent != policy || (minutes != 5 && minutes != 15 && minutes != 60) {
+	if decide("session", 1, a.mode(), flagValue(a.done != nil), flagValue(a.quit), flagValue(a.state.Checking),
+		flagValue(consent == policy), uint64(minutes), 0) != 1 {
 		return false
 	}
 	if len(automatic) > 0 && !a.state.Installed {
@@ -187,7 +188,8 @@ func (a *app) run(ctx context.Context) {
 func (a *app) forget() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.done != nil || a.restricted() || !a.server.id.valid() {
+	if decide("session", 2, a.mode(), flagValue(a.done != nil), flagValue(a.quit), flagValue(a.state.Checking),
+		0, 0, flagValue(a.done == nil && a.server != nil && a.server.id.valid())) != 1 {
 		return false
 	}
 	a.done = make(chan struct{})
@@ -274,7 +276,8 @@ func (a *app) handler(host, key string) http.HandlerFunc {
 			a.mu.Unlock()
 		case "quit":
 			a.mu.Lock()
-			ok = cmd.Visible && a.done == nil && !a.state.Checking
+			ok = cmd.Visible && decide("session", 3, a.mode(), flagValue(a.done != nil), flagValue(a.quit),
+				flagValue(a.state.Checking), 0, 0, 0) == 1
 			if ok {
 				a.quit = true
 				a.state.Phase = "closed"
@@ -299,10 +302,12 @@ func (a *app) handler(host, key string) http.HandlerFunc {
 func (a *app) watchdog(now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.cancel != nil && now.Sub(a.visible) > 6*time.Second {
+	action := decide("watchdog", flagValue(a.done != nil), flagValue(a.state.Checking), flagValue(a.quit),
+		uint64(max(now.Sub(a.visible), 0)), uint64(max(now.Sub(a.seen), 0)))
+	if a.cancel != nil && (action == 0 || action&2 != 0) {
 		a.cancel()
 	}
-	return a.done == nil && !a.state.Checking && (a.quit || now.Sub(a.seen) > 2*time.Minute)
+	return action&4 != 0
 }
 
 // Reopen only this user's running instance. Never honor arbitrary launch URLs.

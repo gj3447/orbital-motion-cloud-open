@@ -125,3 +125,119 @@ pub fn outcome(which: u64, success: u64, healthy: u64) -> u64 {
     if healthy == 1 { return 0; }
     1
 }
+
+// Return one source index for each retained slot. Zero always means
+// "no policy result" at the ABI boundary. Index 0 inside a plan clears
+// that slot. The host can only copy an existing signed receipt.
+pub fn rollback(incoming: u64, failed: u64, other: u64, healthy: u64, previous: u64, spare: u64) -> u64 {
+    if incoming == 0 { return 0; }
+    let mut first = 0u64;
+    let mut first_version = 0u64;
+    let mut second = 0u64;
+    let mut i = 0u64;
+    while i < 3 {
+        i += 1;
+        let v = if i == 1 { healthy } else if i == 2 { previous } else { spare };
+        if v == other || v == first_version || retain(v, 0, failed, incoming) != 1 { continue; }
+        if first == 0 {
+            first = i;
+            first_version = v;
+        } else {
+            second = i;
+            break;
+        }
+    }
+    256 | first | (second << 4)
+}
+
+// Matching bits: current, healthy, previous, spare. Source indices below
+// mean empty (0), event (1), healthy (2), previous (3), spare (4), failed
+// (5) and other failure (6). Do not let a late event retire a newer release.
+pub fn transition(matches: u64, success: u64) -> u64 {
+    if matches > 15 || success > 1 { return 0; }
+    let which = if matches & 1 != 0 { 1 } else if matches & 2 != 0 { 2 }
+        else if matches & 4 != 0 { 3 } else if matches & 8 != 0 { 4 } else { 0 };
+    let healthy_matches = (matches & 2 != 0) as u64;
+    let change = outcome(which, success, healthy_matches);
+    if change == 0 { return 1; }
+    let mut healthy = 2;
+    let mut previous = 3;
+    let mut spare = 4;
+    let mut failed = 5;
+    let mut other = 6;
+    if change == 1 {
+        healthy = 1;
+        if which == 1 { spare = 0; }
+    } else if change == 2 {
+        failed = 1;
+        if healthy_matches == 1 { healthy = 0; }
+    } else {
+        other = 1;
+        if matches & 4 != 0 {
+            previous = if matches & 8 == 0 { 4 } else { 0 };
+            spare = 0;
+        }
+        if matches & 8 != 0 { spare = 0; }
+        if healthy_matches == 1 { healthy = previous; }
+    }
+    healthy | (previous << 4) | (spare << 8) | (failed << 12) | (other << 16)
+}
+
+// Session actions: join, leave, close. The caller supplies authenticated
+// local UI observations and retains all credentials and identifiers.
+pub fn session(action: u64, state: u64, busy: u64, quit: u64, checking: u64, consent: u64, minutes: u64, guest: u64) -> u64 {
+    if busy != 0 { return 0; }
+    if action == 3 && checking == 0 { return 1; }
+    if state != 1 || quit != 0 { return 0; }
+    if action == 2 && guest == 1 { return 1; }
+    if action == 1 && consent == 1 && (minutes == 5 || minutes == 15 || minutes == 60) { return 1; }
+    0
+}
+
+// Bit 0 indicates a valid answer. Bit 1 cancels work. Bit 2 closes the UI.
+pub fn watchdog(busy: u64, checking: u64, quit: u64, hidden_ns: u64, unseen_ns: u64) -> u64 {
+    let mut action = 1u64;
+    if hidden_ns > 6000000000 { action |= 2; }
+    if busy == 0 && checking == 0 && (quit == 1 || unseen_ns > 120000000000) { action |= 4; }
+    action
+}
+
+pub fn limits(workers: u64, bytes: u64, timeout: u64, interval: u64, lease: u64, cpu_only: u64) -> u64 {
+    if workers == 1 && bytes == 65536 && timeout == 5000 && interval == 10000 && lease == 45000 && cpu_only == 1 { return 1; }
+    0
+}
+
+pub fn lease(action: u64, active: u64, stopped: u64, now: u64, expiry: u64) -> u64 {
+    if action == 1 && active == 0 && stopped == 1 { return 1; }
+    if action == 2 { return 1; }
+    if action == 3 && active == 1 && expiry > now && expiry - now <= 46000 { return 1; }
+    0
+}
+
+// The byte, lifetime and deadline limits are independent of transport.
+pub fn assigned(bytes: u64, now: u64, expires: u64, end: u64) -> u64 {
+    if bytes > 0 && bytes <= 65536 && expires > now && expires <= end { return 1; }
+    0
+}
+
+pub fn submit(elapsed_ns: u64, now: u64, expires: u64, cancelled: u64) -> u64 {
+    if elapsed_ns < 5000000000 && now < expires && cancelled == 0 { return 1; }
+    0
+}
+
+pub fn ack(verified: u64, expiry: u64, previous: u64, accepted: u64, before: u64, after: u64, bytes: u64) -> u64 {
+    if verified == 0 || verified > expiry || accepted <= previous || after <= before { return 0; }
+    if accepted - previous == 1 && after - before == bytes { return 1; }
+    0
+}
+
+// Signature, schema, platform and digests are checked by the host first.
+// Expiry applies to new downloads. Stored receipts remain usable offline.
+pub fn publication(rollout: u64, issued: u64, expires: u64, bytes: u64, fresh: u64, now: u64) -> u64 {
+    if rollout > 100 || issued == 0 || expires <= issued || expires > 9223372036854775807 { return 0; }
+    if expires - issued > 15552000 || bytes == 0 || bytes > 33554432 { return 0; }
+    if fresh == 0 { return 1; }
+    if fresh != 1 || now >= expires { return 0; }
+    if issued > now && issued - now > 300 { return 0; }
+    1
+}
